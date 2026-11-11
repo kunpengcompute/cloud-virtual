@@ -1,10 +1,12 @@
-# 鲲鹏920跨代热迁移 用户指南
+# 鲲鹏跨代热迁移 用户指南
+
+本文档介绍虚拟机单向跨代热迁移，涵盖BIOS配置、内核与QEMU编译安装、网桥搭建及热迁移功能与性能测试，包括两种场景：由鲲鹏920处理器向鲲鹏920新型号处理器迁移（适用于openEuler24.03LTSSP1系统）、由鲲鹏920新型号处理器向鲲鹏950处理器迁移（适用于openEuler24.03LTSSP3系统）。
 
 ## 特性描述<a name="ZH-CN_TOPIC_0000002549771341"></a>
 
 ### 简介<a name="ZH-CN_TOPIC_0000002549891359"></a>
 
-本文主要介绍如何在使用openEuler操作系统的鲲鹏服务器上，执行由鲲鹏920服务器向鲲鹏920新型号服务器的虚拟机单向跨代热迁移。
+本文主要介绍如何在使用openEuler操作系统的鲲鹏服务器上，执行虚拟机单向跨代热迁移，包括两种场景：由鲲鹏920处理器向鲲鹏920新型号处理器迁移、由鲲鹏920新型号处理器向鲲鹏950处理器迁移。
 
 虚拟机热迁移（Live Migration）是一种在不中断虚拟机运行的情况下，将虚拟机从一个物理主机迁移到另一个物理主机的技术。跨代热迁移技术的核心优势是支持在不同代的硬件之间迁移虚拟机，从而在硬件升级迭代过程中不影响虚拟机的运行状态和业务连续性。在实践中，跨代热迁移通常要求目标和源硬件支持一定程度的兼容性，同时虚拟机的操作系统和应用也需要能够容忍一定的硬件差异。因此，尽管技术上较为复杂，但它为数据中心和云服务提供了更强的灵活性和业务不中断的保障。
 
@@ -37,20 +39,27 @@
 
 **硬件要求<a name="section26241127"></a>**
 
-硬件要求如[**表 1** 硬件要求](#硬件要求) 所示。
+硬件要求如[**表 1** 鲲鹏920处理器向鲲鹏920新型号处理器迁移硬件要求](#硬件要求) 和 [**表 2** 鲲鹏920新型号处理器向鲲鹏950处理器迁移硬件要求](#硬件要求-920新型号至950) 所示。
 
-**表 1** 硬件要求<a id="硬件要求"></a>
+**表 1** 鲲鹏920处理器向鲲鹏920新型号处理器迁移硬件要求<a id="硬件要求"></a>
 
 |项目|说明|
 |--|--|
 |源端处理器|鲲鹏920处理器|
 |目的端处理器|鲲鹏920新型号处理器|
 
+**表 2** 鲲鹏920新型号处理器向鲲鹏950处理器迁移硬件要求<a id="硬件要求-920新型号至950"></a>
+
+|项目|说明|
+|--|--|
+|源端处理器|鲲鹏920新型号处理器|
+|目的端处理器|鲲鹏950处理器|
+
 **iBMC和BIOS版本要求<a name="section4793193042413"></a>**
 
-iBMC和BIOS版本要求如[**表 2** iBMC和BIOS版本要求](#iBMC和BIOS版本要求) 所示。
+iBMC和BIOS版本要求如[**表 3** iBMC和BIOS版本要求](#iBMC和BIOS版本要求) 所示。
 
-**表 2** iBMC和BIOS版本要求<a id="iBMC和BIOS版本要求"></a>
+**表 3** iBMC和BIOS版本要求<a id="iBMC和BIOS版本要求"></a>
 
 |项目|版本|
 |--|--|
@@ -61,9 +70,9 @@ iBMC和BIOS版本要求如[**表 2** iBMC和BIOS版本要求](#iBMC和BIOS版本
 
 **操作系统和软件要求<a name="section153345522323"></a>**
 
-操作系统和软件要求如[**表 3** 操作系统和软件要求](#操作系统和软件要求) 所示。
+操作系统和软件要求如[**表 4** 鲲鹏920处理器向鲲鹏920新型号处理器迁移操作系统和软件要求](#操作系统和软件要求) 和[**表 5** 鲲鹏920新型号处理器向鲲鹏950处理器迁移操作系统和软件要求](#操作系统和软件要求_950)所示。
 
-**表 3** 操作系统和软件要求<a id="操作系统和软件要求"></a>
+**表 4** 鲲鹏920处理器向鲲鹏920新型号处理器迁移操作系统和软件要求<a id="操作系统和软件要求"></a>
 
 |项目|版本|获取方法|
 |--|--|--|
@@ -75,7 +84,21 @@ iBMC和BIOS版本要求如[**表 2** iBMC和BIOS版本要求](#iBMC和BIOS版本
 |Nginx|1.24.0|yum源安装|
 |Perf|6.6.0-89.0.0.94|yum源安装|
 
+**表 5** 鲲鹏920新型号处理器向鲲鹏950处理器迁移操作系统和软件要求<a id="操作系统和软件要求_950"></a>
+
+|项目|版本|获取方法|
+|--|--|--|
+|OS|openEuler 24.03 LTS SP3|[openEuler 24.03 LTS SP3 ISO镜像](https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/ISO/aarch64/openEuler-24.03-LTS-SP3-aarch64-dvd.iso)|
+|内核|6.6.0|源码：[kernel源码仓库（OLK-6.6分支）](https://gitcode.com/openeuler/kernel)|
+|Libvirt|9.10.0|PR链接：[Libvirt PR链接](https://gitcode.com/openeuler/libvirt/pull/459)|
+|QEMU|8.2.0|yum源安装|
+|Redis|6.2.7|yum源安装|
+|Nginx|1.24.0|yum源安装|
+|Perf|6.6.0-89.0.0.94|yum源安装|
+
 ### 配置BIOS<a name="ZH-CN_TOPIC_0000002518411504"></a>
+
+鲲鹏920处理器向鲲鹏920新型号处理器迁移有BIOS要求，鲲鹏920新型号处理器向鲲鹏950处理器迁移没有BIOS要求。
 
 #### 配置源端BIOS<a name="ZH-CN_TOPIC_0000002549771345"></a>
 
@@ -101,13 +124,16 @@ iBMC和BIOS版本要求如[**表 2** iBMC和BIOS版本要求](#iBMC和BIOS版本
 
 ### 编译安装服务器内核<a name="ZH-CN_TOPIC_0000002518251594"></a>
 
-源端鲲鹏920服务器与目的端鲲鹏920新型号服务器均安装openEuler 24.03 LTS SP1系统，并且在openEuler 24.03 LTS SP1系统的基础上编译安装定制6.6内核。
+源端鲲鹏920服务器与目的端鲲鹏920新型号服务器均安装openEuler 24.03 LTS SP1系统，并且在openEuler 24.03 LTS SP1系统的基础上编译安装定制6.6内核。源端鲲鹏920新型号服务器与目的端鲲鹏950服务器均安装openEuler 24.03 LTS SP3系统，并且在openEuler 24.03 LTS SP3系统的基础上编译安装最新的6.6内核。
 
 >![](public_sys-resources/icon-notice.gif) **须知：** 
 >
 >- 因特性安装过程涉及到系统文件的修改，安装过程中的各操作默认由**root**用户执行，非**root**用户下进行相关操作应自行确保具有相关权限。
 >- 编译安装内核步骤中涉及到的路径与文件名需根据实际情况修改。
 >- 需要提前配置好yum源。
+>- 只有源端为鲲鹏920服务器，目的端为鲲鹏920新型号服务器时，才需要安装定制的6.6内核。源端为鲲鹏920新型号服务器，目的端为鲲鹏950服务器时，只用安装最新的6.6内核即可。
+
+#### 源端为鲲鹏920处理器目的端为鲲鹏920新型号处理器
 
 1. 安装内核编译需要的相关依赖包。
 
@@ -194,9 +220,70 @@ iBMC和BIOS版本要求如[**表 2** iBMC和BIOS版本要求](#iBMC和BIOS版本
     reboot
     ```
 
+#### 源端为鲲鹏920新型号处理器目的端为鲲鹏950处理器
+
+1. 安装内核编译需要的相关依赖包。
+
+    ```bash
+    yum -y install rpm-build openssl-devel bc rsync gcc gcc-c++ flex bison m4 git glib2-devel spice-protocol zlib-devel libffi-devel libgcrypt-devel libnfs-devel libiscsi-devel libseccomp-devel libaio-devel libcap-ng-devel librados2-devel librbd1-devel libfdt-devel libpng-devel spice-server-devel numactl-devel dwarves elfutils-libelf-devel ncurses-devel cmake make liburing-devel ninja-build
+    ```
+
+2. 获取开源版本内核源码。
+
+    ```bash
+    cd /home
+    git clone https://gitcode.com/openeuler/kernel.git
+    cd kernel
+    ```
+
+3. 复制当前系统配置文件作为编译配置文件，并做如下修改。
+
+    ```bash
+    cp /boot/config-6.6.0-132.0.0.111.oe2403sp3.aarch64 .config
+    vim .config
+    CONFIG_SYSTEM_TRUSTED_KEYS=""
+    ```
+
+4. 生成编译配置，执行成功后直接exit。
+
+    ```bash
+    make menuconfig
+    ```
+
+5. 编译内核。
+
+    ```bash
+    make binrpm-pkg -j
+    ```
+
+6. 安装内核，更新引导文件。
+
+    >![](public_sys-resources/icon-note.gif) **说明：** 
+    >编译生成的RPM包所在的路径需要根据实际情况替换。
+
+    ```bash
+    rpm -ivh /root/rpmbuild/RPMS/aarch64/kernel-6.6.0-132.0.0.111.oe2403sp3.aarch64.rpm --force
+    grub2-mkconfig -o /boot/efi/EFI/openEuler/grub.cfg
+    ```
+
+7. 重启系统并进入BMC切换到新的内核。
+
+    ```bash
+    reboot
+    ```
+
 ### 编译安装QEMU<a name="ZH-CN_TOPIC_0000002518411500"></a>
 
-源端鲲鹏920服务器与目的端鲲鹏920新型号服务器均需要编译安装定制的qemu 8.2.0。
+源端鲲鹏920服务器与目的端鲲鹏920新型号服务器均需要编译安装定制的qemu 8.2.0。源端鲲鹏920新型号服务器与目的端鲲鹏950服务器安装最新yum源的qemu 8.2.0即可。
+
+- 源端为鲲鹏920服务器、目的端为鲲鹏920新型号服务器时，执行如下步骤1至步骤4，编译安装定制的qemu 8.2.0。
+- 源端为鲲鹏920新型号服务器、目的端为鲲鹏950服务器时，无需执行如下步骤，直接使用yum源安装qemu 8.2.0即可。
+
+    安装命令如下：
+
+    ```shell
+    yum -y install qemu
+    ```
 
 1. 获取开源版本QEMU源码，并进入qemu-8.2.0分支。
 
@@ -234,11 +321,36 @@ iBMC和BIOS版本要求如[**表 2** iBMC和BIOS版本要求](#iBMC和BIOS版本
 
 ### 安装Libvirt<a name="ZH-CN_TOPIC_0000002518251590"></a>
 
-源端与目的端服务器均使用yum安装Libvirt即可。
+源端鲲鹏920服务器与目的端鲲鹏920新型号服务器均使用yum安装Libvirt即可。
 
 ```shell
 yum -y install libvirt edk2-aarch64.noarch
 ```
+
+源端鲲鹏920新型号服务器与目的端鲲鹏950服务器需要安装最新的Libvirt版本。
+
+1. 克隆libvirt最新源码。
+
+    ```bash
+    git clone https://gitcode.com/openeuler/libvirt.git
+    ```
+
+2. 切换到libvirt 9.10.0分支，编译安装libvirt。
+
+    ```bash
+    cd libvirt
+    git checkout -b libvirt-9.10.0 origin/libvirt-9.10.0
+    meson setup build --prefix=/usr/local --buildtype=debug -Ddocs=disabled -Dgit_werror=disabled
+    ninja -C build -j 100
+    ninja -C build install  
+    ```
+
+3. 启动libvirt
+
+    ```bash
+    virtlogd -d
+    libvirtd -d
+    ```
 
 ### 修改系统与Libvirt配置<a name="ZH-CN_TOPIC_0000002518251596"></a>
 
@@ -301,7 +413,7 @@ yum -y install libvirt edk2-aarch64.noarch
 
 ### 搭建网桥<a name="ZH-CN_TOPIC_0000002549771347"></a>
 
-鲲鹏920虚拟机跨代热迁移测试环境使用Linux网桥进行网络通信。
+虚拟机跨代热迁移测试环境使用Linux网桥进行网络通信。
 
 >![](public_sys-resources/icon-notice.gif) **须知：** 
 >
@@ -386,7 +498,7 @@ yum -y install libvirt edk2-aarch64.noarch
 
 ### 配置源端虚拟机xml<a name="ZH-CN_TOPIC_0000002549891363"></a>
 
-虚拟机配置以4C8G为例，需要对源端虚拟机xml内容做如下修改。
+源端为鲲鹏920服务器时，需要对源端虚拟机xml内容做如下修改。
 
 1. 编辑源端虚拟机xml。
 
@@ -411,6 +523,55 @@ yum -y install libvirt edk2-aarch64.noarch
           <qemu:arg value='pmcr-n=8,denied-events-type.0=bus-cycles,denied-events-type.1=l1i-cache-lmiss,denied-events-type.2=l3d-cache-allocate,denied-events-type.3=l3d-cache-refill,denied-events-type.4=l3d-cache,denied-events-type.5=l1d-cache-lmiss-rd,denied-events-type.6=op-spec,denied-events-type.7=stall,denied-events-type.8=stall-slot-backend,denied-events-type.9=stall-slot-frontend,denied-events-type.10=stall-slot,denied-events-type.11=ldst-align-lat,denied-events-type.12=ld-align-lat,denied-events-type.13=st-align-lat,x-target-impl-cpus=0x481fd010:0x0-0x480fd020:0x0'/>
        </qemu:commandline>
     ```
+
+源端为鲲鹏920新型号服务器时，需要对源端虚拟机xml内容做如下修改。
+
+   ```xml
+  <cpu mode='host-passthrough' check='none'>
+    <feature policy='disable' name='pauth'/>
+    <feature policy='disable' name='pmu'/>
+    <feature policy='disable' name='sve'/>
+    <feature policy='require' name='pfr1_el1_nmi'/>
+    <feature policy='require' name='isar1_el1_ls64'/>
+    <feature policy='require' name='isar1_el1_xs'/>
+    <feature policy='require' name='isar1_el1_lrcpc'/>
+    <feature policy='require' name='isar2_el1_rprfm'/>
+    <feature policy='require' name='isar2_el1_clrbhb'/>
+    <feature policy='require' name='isar2_el1_pac_frac'/>
+    <feature policy='require' name='isar2_el1_bc'/>
+    <feature policy='require' name='isar2_el1_rpres'/>
+    <feature policy='require' name='isar2_el1_wfxt'/>
+    <feature policy='require' name='mmfr0_el1_fgt'/>
+    <feature policy='require' name='mmfr0_el1_bigend'/>
+    <feature policy='require' name='mmfr1_el1_ecbhb'/>
+    <feature policy='require' name='mmfr1_el1_cmow'/>
+    <feature policy='require' name='mmfr1_el1_tidcp1'/>
+    <feature policy='require' name='mmfr1_el1_ntlbpa'/>
+    <feature policy='require' name='mmfr1_el1_afp'/>
+    <feature policy='require' name='mmfr1_el1_hcx'/>
+    <feature policy='require' name='mmfr1_el1_ets'/>
+    <feature policy='require' name='mmfr1_el1_pan'/>
+    <feature policy='require' name='mmfr1_el1_hafdbs'/>
+    <feature policy='require' name='mmfr2_el1_cnp'/>
+    <feature policy='require' name='mmfr3_el1_tcrx'/>
+    <feature policy='require' name='dfr0_el1_pmuver'/>
+    <feature policy='require' name='dfr0_el1_debugver'/>
+    <feature policy='require' name='dfr0_el1_doublelock'/>
+    <feature policy='require' name='zfr0_el1_f64mm'/>
+    <feature policy='require' name='zfr0_el1_f32mm'/>
+    <feature policy='require' name='zfr0_el1_sm4'/>
+    <feature policy='require' name='zfr0_el1_sha3'/>
+    <feature policy='require' name='zfr0_el1_bitperm'/>
+    <feature policy='require' name='zfr0_el1_aes'/>
+    <feature policy='require' name='zfr0_el1_svever'/>
+    <feature policy='require' name='ctr_el0_l1ip'/>
+    <targetImplCpus>
+      <cpu midr='0x480fd020' revidr='0x00000000'/>
+      <cpu midr='0x480fd030' revidr='0x00000000'/>
+      <cpu midr='0x480fd060' revidr='0x00000000'/>
+    </targetImplCpus>
+  </cpu>
+   ```
 
 ## 热迁移测试<a name="ZH-CN_TOPIC_0000002549891361"></a>
 
@@ -439,6 +600,7 @@ yum install -y perf
 
 >![](public_sys-resources/icon-notice.gif) **须知：** 
 >如果虚拟机磁盘镜像是非共享存储形式的，需要将虚拟磁盘镜像提前复制到目的端物理机相同目录下。
+>源端鲲鹏920新型号服务器与目的端鲲鹏950服务器进行热迁移测试时，不开启PMU事件采集，迁移完成后，在客户端物理机检查压测能否正常完成即可。
 
 1. 启动源端虚拟机。
 
