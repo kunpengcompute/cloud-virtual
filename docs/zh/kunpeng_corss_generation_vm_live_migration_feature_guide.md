@@ -220,58 +220,6 @@ iBMC和BIOS版本要求如[**表 3** iBMC和BIOS版本要求](#iBMC和BIOS版本
     reboot
     ```
 
-#### 源端为鲲鹏920新型号处理器目的端为鲲鹏950处理器
-
-1. 安装内核编译需要的相关依赖包。
-
-    ```bash
-    yum -y install rpm-build openssl-devel bc rsync gcc gcc-c++ flex bison m4 git glib2-devel spice-protocol zlib-devel libffi-devel libgcrypt-devel libnfs-devel libiscsi-devel libseccomp-devel libaio-devel libcap-ng-devel librados2-devel librbd1-devel libfdt-devel libpng-devel spice-server-devel numactl-devel dwarves elfutils-libelf-devel ncurses-devel cmake make liburing-devel ninja-build
-    ```
-
-2. 获取开源版本内核源码。
-
-    ```bash
-    cd /home
-    git clone https://gitcode.com/openeuler/kernel.git
-    cd kernel
-    ```
-
-3. 复制当前系统配置文件作为编译配置文件，并做如下修改。
-
-    ```bash
-    cp /boot/config-6.6.0-132.0.0.111.oe2403sp3.aarch64 .config
-    vim .config
-    CONFIG_SYSTEM_TRUSTED_KEYS=""
-    ```
-
-4. 生成编译配置，执行成功后直接exit。
-
-    ```bash
-    make menuconfig
-    ```
-
-5. 编译内核。
-
-    ```bash
-    make binrpm-pkg -j
-    ```
-
-6. 安装内核，更新引导文件。
-
-    >![](public_sys-resources/icon-note.gif) **说明：** 
-    >编译生成的RPM包所在的路径需要根据实际情况替换。
-
-    ```bash
-    rpm -ivh /root/rpmbuild/RPMS/aarch64/kernel-6.6.0-132.0.0.111.oe2403sp3.aarch64.rpm --force
-    grub2-mkconfig -o /boot/efi/EFI/openEuler/grub.cfg
-    ```
-
-7. 重启系统并进入BMC切换到新的内核。
-
-    ```bash
-    reboot
-    ```
-
 ### 编译安装QEMU<a name="ZH-CN_TOPIC_0000002518411500"></a>
 
 源端鲲鹏920服务器与目的端鲲鹏920新型号服务器均需要编译安装定制的qemu 8.2.0。源端鲲鹏920新型号服务器与目的端鲲鹏950服务器安装最新yum源的qemu 8.2.0即可。
