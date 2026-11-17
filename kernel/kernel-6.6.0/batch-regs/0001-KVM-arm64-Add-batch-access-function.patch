@@ -1,0 +1,229 @@
+From 6a1fd1b5bce13ea5ec2ee48a47e32c02dfe8fc06 Mon Sep 17 00:00:00 2001
+From: wangyize <wangyize7@huawei.com>
+Date: Fri, 23 Oct 2026 10:19:51 +0800
+Subject: [PATCH 1/3] KVM: arm64: Add batch access function
+
+kunpeng inclusion
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10180
+
+-------------------------------------------------
+
+Add KVM_DEV_ARM_VGIC_GRP_BATCH_REGS, KVM_DEV_ARM_VGIC_BATCH_MAX,
+and kvm_dev_arm_vgic_batch_entry struct to UAPI header.
+
+Add KVM_DEV_ARM_VGIC_ATTR_FLAG_LOCKED to vgic.h.
+
+Add batch functions:
+-vgic_v3_batch_access: Allows userspace to read or write multiple VGIC
+ registers in a single system call.
+
+Signed-off-by: Chuan Zheng <zhengchuan@huawei.com>
+Signed-off-by: Yize Wang <wangyize7@huawei.com>
+---
+ arch/arm64/include/uapi/asm/kvm.h     |   9 +++
+ arch/arm64/kvm/vgic/vgic-kvm-device.c | 111 +++++++++++++++++++++++---
+ arch/arm64/kvm/vgic/vgic.h            |   2 +
+ 3 files changed, 113 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm64/include/uapi/asm/kvm.h b/arch/arm64/include/uapi/asm/kvm.h
+index 99c0e43c43dd..08fb64b33535 100644
+--- a/arch/arm64/include/uapi/asm/kvm.h
++++ b/arch/arm64/include/uapi/asm/kvm.h
+@@ -433,12 +433,21 @@ enum {
+ #define KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS 6
+ #define KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO  7
+ #define KVM_DEV_ARM_VGIC_GRP_ITS_REGS 8
++#define KVM_DEV_ARM_VGIC_GRP_MAINT_IRQ 9
++#define KVM_DEV_ARM_VGIC_GRP_BATCH_REGS 10
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT	10
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_MASK \
+ 			(0x3fffffULL << KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT)
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INTID_MASK	0x3ff
+ #define VGIC_LEVEL_INFO_LINE_LEVEL	0
+ 
++#define KVM_DEV_ARM_VGIC_BATCH_MAX 4096
++struct kvm_dev_arm_vgic_batch_entry {
++    __u32 group;
++    __u64 attr;
++    __u32 val;
++};
++
+ #define   KVM_DEV_ARM_VGIC_CTRL_INIT		0
+ #define   KVM_DEV_ARM_ITS_SAVE_TABLES           1
+ #define   KVM_DEV_ARM_ITS_RESTORE_TABLES        2
+diff --git a/arch/arm64/kvm/vgic/vgic-kvm-device.c b/arch/arm64/kvm/vgic/vgic-kvm-device.c
+index 2f9e8c611f64..96bd84af8c21 100644
+--- a/arch/arm64/kvm/vgic/vgic-kvm-device.c
++++ b/arch/arm64/kvm/vgic/vgic-kvm-device.c
+@@ -537,14 +537,21 @@ static int vgic_v3_attr_regs_access(struct kvm_device *dev,
+ 			return -EFAULT;
+ 	}
+ 
+-	mutex_lock(&dev->kvm->lock);
++	/* If the caller has not indicated that it already holds the necessary locks
++	 * (e.g., via KVM_DEV_ARM_VGIC_ATTR_FLAG_LOCKED), we must acquire the VM lock
++	 * and pause all VCPUs to ensure consistent access to VGIC state. This prevents
++	 * race conditions with concurrent interrupt injection or VCPU execution.
++	 */
++	if (attr->flags != KVM_DEV_ARM_VGIC_ATTR_FLAG_LOCKED) {
++		mutex_lock(&dev->kvm->lock);
+ 
+-	if (!lock_all_vcpus(dev->kvm)) {
+-		mutex_unlock(&dev->kvm->lock);
+-		return -EBUSY;
+-	}
++		if (!lock_all_vcpus(dev->kvm)) {
++			mutex_unlock(&dev->kvm->lock);
++			return -EBUSY;
++		}
+ 
+-	mutex_lock(&dev->kvm->arch.config_lock);
++		mutex_lock(&dev->kvm->arch.config_lock);
++	}
+ 
+ 	if (unlikely(!vgic_initialized(dev->kvm))) {
+ 		ret = -EBUSY;
+@@ -582,9 +589,15 @@ static int vgic_v3_attr_regs_access(struct kvm_device *dev,
+ 	}
+ 
+ out:
+-	mutex_unlock(&dev->kvm->arch.config_lock);
+-	unlock_all_vcpus(dev->kvm);
+-	mutex_unlock(&dev->kvm->lock);
++    /* Release the locks acquired at the beginning of this function,
++	 * but only if we actually acquired them.
++	 * The order of unlocking must be the reverse of locking.
++	 */
++	if (attr->flags != KVM_DEV_ARM_VGIC_ATTR_FLAG_LOCKED) {
++		mutex_unlock(&dev->kvm->arch.config_lock);
++		unlock_all_vcpus(dev->kvm);
++		mutex_unlock(&dev->kvm->lock);
++	}
+ 
+ 	if (!ret && uaccess && !is_write) {
+ 		u32 __user *uaddr = (u32 __user *)(unsigned long)attr->addr;
+@@ -594,6 +607,79 @@ static int vgic_v3_attr_regs_access(struct kvm_device *dev,
+ 	return ret;
+ }
+ 
++/* vgic_v3_batch_access - Batch access to VGIC registers
++ *
++ * @dev: The VGIC device
++ * @attr: The device attribute containing the batch entries
++ * @is_write: True for write, false for read
++ *
++ * This function allows userspace to read or write multiple VGIC registers
++ * in a single system call, reducing overhead during live migration.
++ *
++ * Returns: 0 on success, or the first error encountered.
++ */
++static int vgic_v3_batch_access(struct kvm_device *dev,
++				struct kvm_device_attr *attr, bool is_write)
++{
++	struct kvm_dev_arm_vgic_batch_entry __user *uentries;
++	struct kvm_dev_arm_vgic_batch_entry *entries;
++	struct kvm_device_attr sub_attr;
++	u32 count = attr->attr;
++	int ret = 0, i;
++
++	if (!count || count > KVM_DEV_ARM_VGIC_BATCH_MAX)
++		return -EINVAL;
++
++	entries = kvmalloc_array(count, sizeof(*entries), GFP_KERNEL);
++	if (!entries)
++		return -ENOMEM;
++
++	uentries = (void __user *)attr->addr;
++	if (copy_from_user(entries, uentries, count * sizeof(*entries))) {
++		kvfree(entries);
++		return -EFAULT;
++	}
++
++	mutex_lock(&dev->kvm->lock);
++	if (!lock_all_vcpus(dev->kvm)) {
++		mutex_unlock(&dev->kvm->lock);
++		kvfree(entries);
++		return -EBUSY;
++	}
++	mutex_lock(&dev->kvm->arch.config_lock);
++
++	/* Process each entry in the batch */
++	for (i = 0; i < count; i++) {
++		int err;
++
++		sub_attr.group = entries[i].group;
++		sub_attr.attr = entries[i].attr;
++		sub_attr.addr = (unsigned long)uentries + i * sizeof(struct kvm_dev_arm_vgic_batch_entry) +
++			offsetof(struct kvm_dev_arm_vgic_batch_entry, val);
++
++		/* Set flag to indicate that locks are already held.
++		 * This prevents vgic_v3_attr_regs_access from acquiring locks again,
++		 * avoiding deadlock and overhead.
++		 */
++		sub_attr.flags = KVM_DEV_ARM_VGIC_ATTR_FLAG_LOCKED;
++
++		err = vgic_v3_attr_regs_access(dev, &sub_attr, is_write);
++
++		if (err) {
++			pr_err("group %d attr %lld get err %d \n", sub_attr.group, sub_attr.attr, err);
++			ret = err;
++			break;
++		}
++	}
++
++	mutex_unlock(&dev->kvm->arch.config_lock);
++	unlock_all_vcpus(dev->kvm);
++	mutex_unlock(&dev->kvm->lock);
++
++	kvfree(entries);
++	return ret;
++}
++
+ static int vgic_v3_set_attr(struct kvm_device *dev,
+ 			    struct kvm_device_attr *attr)
+ {
+@@ -603,6 +689,8 @@ static int vgic_v3_set_attr(struct kvm_device *dev,
+ 	case KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS:
+ 	case KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO:
+ 		return vgic_v3_attr_regs_access(dev, attr, true);
++	case KVM_DEV_ARM_VGIC_GRP_BATCH_REGS:
++		return vgic_v3_batch_access(dev, attr, true);
+ 	default:
+ 		return vgic_set_common_attr(dev, attr);
+ 	}
+@@ -617,6 +705,8 @@ static int vgic_v3_get_attr(struct kvm_device *dev,
+ 	case KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS:
+ 	case KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO:
+ 		return vgic_v3_attr_regs_access(dev, attr, false);
++	case KVM_DEV_ARM_VGIC_GRP_BATCH_REGS:
++		return vgic_v3_batch_access(dev, attr, false);
+ 	default:
+ 		return vgic_get_common_attr(dev, attr);
+ 	}
+@@ -654,6 +744,9 @@ static int vgic_v3_has_attr(struct kvm_device *dev,
+ 		case KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES:
+ 			return 0;
+ 		}
++		break;
++	case KVM_DEV_ARM_VGIC_GRP_BATCH_REGS:
++		return 0;
+ 	}
+ 	return -ENXIO;
+ }
+diff --git a/arch/arm64/kvm/vgic/vgic.h b/arch/arm64/kvm/vgic/vgic.h
+index f78c026c20f0..d25378c4e552 100644
+--- a/arch/arm64/kvm/vgic/vgic.h
++++ b/arch/arm64/kvm/vgic/vgic.h
+@@ -63,6 +63,8 @@
+ 				      KVM_REG_ARM_VGIC_SYSREG_CRM_MASK | \
+ 				      KVM_REG_ARM_VGIC_SYSREG_OP2_MASK)
+ 
++#define KVM_DEV_ARM_VGIC_ATTR_FLAG_LOCKED 12
++
+ /*
+  * As per Documentation/virt/kvm/devices/arm-vgic-its.rst,
+  * below macros are defined for ITS table entry encoding.
+-- 
+2.50.1 (Apple Git-155)
+

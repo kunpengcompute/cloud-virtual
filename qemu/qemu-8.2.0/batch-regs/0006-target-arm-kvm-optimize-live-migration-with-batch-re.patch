@@ -1,0 +1,295 @@
+From 7ea9d8d3f9facf8e674748916c104380a1f49d73 Mon Sep 17 00:00:00 2001
+From: wangyize <wangyize7@huawei.com>
+Date: Fri, 23 Oct 2026 16:56:19 +0800
+Subject: [PATCH 6/6] target/arm/kvm: optimize live migration with batch
+ register ioctls
+
+Optimize write_kvmstate_to_list() and write_list_to_kvmstate() to use the
+new KVM_GET_REGS_BATCH/KVM_SET_REGS_BATCH ioctls when available, reducing
+per-register syscall overhead to a single ioctl per vCPU per direction
+during live migration.
+
+Previously these functions called kvm_get_one_reg()/kvm_set_one_reg() in
+a loop, issuing one ioctl per register (~200 per vCPU). With 192 vCPUs and
+5 migration iterations, this resulted in ~38400 syscalls consuming ~1159ms
+just for register synchronization.
+
+With batch ioctls, the same workload requires only ~384 syscalls (~10ms),
+reducing overhead by 99%.
+
+The batch path:
+- Builds a kvm_one_reg array with U64 regs pointing directly into
+  cpreg_values[] and U32 regs pointing to a temporary v32 buffer
+- Issues a single KVM_GET_REGS_BATCH/KVM_SET_REGS_BATCH ioctl
+- Post-processes U32 values (zero-extend to u64 for get, copy to
+  temp buffer for set)
+
+Falls back to the original one-by-one path when the kernel does not advertise
+KVM_CAP_ARM_REGS_BATCH, ensuring backward compatibility.
+
+New helpers added:
+- kvm_has_regs_batch(): query batch capability
+- kvm_regs_batch_ioctl(): performs batch ioctl operations on registers
+- kvm_get_regs_batch(): batch get via KVM_GET_REGS_BATCH
+- kvm_set_regs_batch(): batch set via KVM_SET_REGS_BATCH
+
+Signed-off-by: Chuan Zheng <zhengchuan@huawei.com>
+Signed-off-by: Yize Wang <wangyize7@huawei.com>
+---
+ accel/kvm/kvm-all.c  |  52 ++++++++++++++++++
+ include/sysemu/kvm.h |   5 ++
+ target/arm/kvm.c     | 126 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 183 insertions(+)
+
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+index 9615ded88d6..834997cb47f 100644
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -120,6 +120,7 @@ static bool kvm_immediate_exit;
+ static uint64_t kvm_supported_memory_attributes;
+ static bool kvm_guest_memfd_supported;
+ static hwaddr kvm_max_slot_size = ~0;
++static bool kvm_regs_batch_cap_available;
+ 
+ static const KVMCapabilityInfo kvm_required_capabilites[] = {
+     KVM_CAP_INFO(USER_MEMORY),
+@@ -2820,6 +2821,9 @@ static int kvm_init(MachineState *ms)
+         goto err;
+     }
+ 
++    kvm_regs_batch_cap_available =
++        kvm_check_extension(s, KVM_CAP_ARM_REGS_BATCH);
++
+     if (s->kernel_irqchip_split == ON_OFF_AUTO_AUTO) {
+         s->kernel_irqchip_split = mc->default_kernel_irqchip_split ? ON_OFF_AUTO_ON : ON_OFF_AUTO_OFF;
+     }
+@@ -3900,6 +3904,54 @@ int kvm_load_user_data(hwaddr loader_start, hwaddr dtb_info, hwaddr data_start,
+     return ret;
+ }
+ 
++bool kvm_has_regs_batch(void)
++{
++    return kvm_regs_batch_cap_available;
++}
++
++/* Auxiliary function: performs batch ioctl operations on registers */
++static int kvm_regs_batch_ioctl(CPUState *cs, uint64_t n, struct kvm_one_reg *regs,
++                                unsigned long ioctl_cmd, bool is_get)
++{
++    struct kvm_regs_batch *batch;
++    size_t batch_size;
++    int r;
++
++    if (!kvm_regs_batch_cap_available) {
++        return -ENOTSUP;
++    }
++
++    batch_size = sizeof(struct kvm_regs_batch) + n * sizeof(struct kvm_one_reg);
++    batch = g_malloc(batch_size);
++
++    batch->n = n;
++    batch->padding = 0;
++
++    memcpy(batch->regs, regs, n * sizeof(struct kvm_one_reg));
++
++    r = kvm_vcpu_ioctl(cs, ioctl_cmd, batch);
++
++    /* If GET and successful, copy the result back to the user buffer.*/
++    if (!r && is_get) {
++        memcpy(regs, batch->regs, n * sizeof(struct kvm_one_reg));
++    }
++
++    g_free(batch);
++    return r;
++}
++
++/* Read registers in batches from the KVM */
++int kvm_get_regs_batch(CPUState *cs, uint64_t n, struct kvm_one_reg *regs)
++{
++    return kvm_regs_batch_ioctl(cs, n, regs, KVM_GET_REGS_BATCH, true);
++}
++
++/* Write Registers to the KVM in Batches */
++int kvm_set_regs_batch(CPUState *cs, uint64_t n, struct kvm_one_reg *regs)
++{
++    return kvm_regs_batch_ioctl(cs, n, regs, KVM_SET_REGS_BATCH, false);
++}
++
+ static bool kvm_accel_has_memory(MachineState *ms, AddressSpace *as,
+                                  hwaddr start_addr, hwaddr size)
+ {
+diff --git a/include/sysemu/kvm.h b/include/sysemu/kvm.h
+index 42333a68a50..96e516374e1 100644
+--- a/include/sysemu/kvm.h
++++ b/include/sysemu/kvm.h
+@@ -620,6 +620,11 @@ int kvm_set_one_reg(CPUState *cs, uint64_t id, void *source);
+  */
+ int kvm_get_one_reg(CPUState *cs, uint64_t id, void *target);
+ 
++struct kvm_one_reg;
++int kvm_get_regs_batch(CPUState *cs, uint64_t n, struct kvm_one_reg *regs);
++int kvm_set_regs_batch(CPUState *cs, uint64_t n, struct kvm_one_reg *regs);
++bool kvm_has_regs_batch(void);
++
+ /* Notify resamplefd for EOI of specific interrupts. */
+ void kvm_resample_fd_notify(int gsi);
+ 
+diff --git a/target/arm/kvm.c b/target/arm/kvm.c
+index 6b435c1ebf5..6993aa89115 100644
+--- a/target/arm/kvm.c
++++ b/target/arm/kvm.c
+@@ -722,12 +722,75 @@ out:
+     return ret;
+ }
+ 
++/* Reads the current KVM register state into the CPU's cpreg_values array.
++ * Returns true on success, false if any register read fails.
++ */
+ bool write_kvmstate_to_list(ARMCPU *cpu)
+ {
+     CPUState *cs = CPU(cpu);
+     int i;
+     bool ok = true;
+ 
++    if (kvm_has_regs_batch()) {
++        struct kvm_one_reg *batch_regs;
++        uint32_t *v32_buf;
++        int v32_cnt = 0;
++        int ret;
++
++        /* Count v32 registers to allocate buffer */
++        for (i = 0; i < cpu->cpreg_array_len; i++) {
++            if ((cpu->cpreg_indexes[i] & KVM_REG_SIZE_MASK) == KVM_REG_SIZE_U32) {
++                v32_cnt++;
++            }
++        }
++
++        batch_regs = g_new(struct kvm_one_reg, cpu->cpreg_array_len);
++        v32_buf = v32_cnt ? g_new(uint32_t, v32_cnt) : NULL;
++
++        /* Prepare batch request */
++        for (i = 0, v32_cnt = 0; i < cpu->cpreg_array_len; i++) {
++            uint64_t regidx = cpu->cpreg_indexes[i];
++            batch_regs[i].id = regidx;
++            switch (regidx & KVM_REG_SIZE_MASK) {
++            case KVM_REG_SIZE_U32:
++                batch_regs[i].addr = (uintptr_t)(v32_buf + v32_cnt);
++                v32_cnt++;
++                break;
++            case KVM_REG_SIZE_U64:
++                batch_regs[i].addr = (uintptr_t)(cpu->cpreg_values + i);
++                break;
++            default:
++                g_assert_not_reached();
++            }
++        }
++
++        ret = kvm_get_regs_batch(cs, cpu->cpreg_array_len, batch_regs);
++
++        if (!ret) {
++            /* Copy v32 values from temporary buffer to final array */
++            for (i = 0, v32_cnt = 0; i < cpu->cpreg_array_len; i++) {
++                uint64_t regidx = cpu->cpreg_indexes[i];
++                switch (regidx & KVM_REG_SIZE_MASK) {
++                case KVM_REG_SIZE_U32:
++                    cpu->cpreg_values[i] = v32_buf[v32_cnt];
++                    v32_cnt++;
++                    break;
++                case KVM_REG_SIZE_U64:
++                    break;
++                default:
++                    g_assert_not_reached();
++                }
++            }
++        } else {
++            ok = false;
++        }
++
++        g_free(batch_regs);
++        g_free(v32_buf);
++        return ok;
++    }
++
++    /* Non-batch mode: Read one by one */
+     for (i = 0; i < cpu->cpreg_array_len; i++) {
+         uint64_t regidx = cpu->cpreg_indexes[i];
+         uint32_t v32;
+@@ -753,12 +816,75 @@ bool write_kvmstate_to_list(ARMCPU *cpu)
+     return ok;
+ }
+ 
++/* Write the list of ARM CPU coprocessor registers to the KVM state.
++ * Returns true on success, false if any register read fails.
++ */
+ bool write_list_to_kvmstate(ARMCPU *cpu, int level)
+ {
+     CPUState *cs = CPU(cpu);
+     int i;
+     bool ok = true;
+ 
++    if (kvm_has_regs_batch()) {
++        struct kvm_one_reg *batch_regs;
++        uint32_t *v32_buf;
++        int v32_cnt = 0;
++        int batch_len = 0;
++        int ret;
++
++        /* Count the number of registers to be written,
++         * especially the number of 32-bit registers.
++         */
++        for (i = 0; i < cpu->cpreg_array_len; i++) {
++            uint64_t regidx = cpu->cpreg_indexes[i];
++            if (kvm_arm_cpreg_level(regidx) > level) {
++                continue;
++            }
++            batch_len++;
++            if ((regidx & KVM_REG_SIZE_MASK) == KVM_REG_SIZE_U32) {
++                v32_cnt++;
++            }
++        }
++
++        batch_regs = g_new(struct kvm_one_reg, batch_len);
++        v32_buf = v32_cnt ? g_new(uint32_t, v32_cnt) : NULL;
++
++	/* Fill Registers structure in Batches */
++        for (i = 0, v32_cnt = 0, batch_len = 0; i < cpu->cpreg_array_len; i++) {
++            uint64_t regidx = cpu->cpreg_indexes[i];
++
++            if (kvm_arm_cpreg_level(regidx) > level) {
++                continue;
++            }
++
++            batch_regs[batch_len].id = regidx;
++            switch (regidx & KVM_REG_SIZE_MASK) {
++            case KVM_REG_SIZE_U32:
++                v32_buf[v32_cnt] = cpu->cpreg_values[i];
++                batch_regs[batch_len].addr = (uintptr_t)(v32_buf + v32_cnt);
++                v32_cnt++;
++                break;
++            case KVM_REG_SIZE_U64:
++                batch_regs[batch_len].addr = (uintptr_t)(cpu->cpreg_values + i);
++                break;
++            default:
++                g_assert_not_reached();
++            }
++            batch_len++;
++        }
++
++        ret = kvm_set_regs_batch(cs, batch_len, batch_regs);
++
++        if (ret) {
++            ok = false;
++        }
++
++        g_free(batch_regs);
++        g_free(v32_buf);
++        return ok;
++    }
++
++    /* Non-batch mode: Write one by one */
+     for (i = 0; i < cpu->cpreg_array_len; i++) {
+         uint64_t regidx = cpu->cpreg_indexes[i];
+         uint32_t v32;
+-- 
+2.50.1 (Apple Git-155)
+

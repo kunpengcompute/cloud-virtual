@@ -1,0 +1,50 @@
+From fe4a64c3a76bc998506f7133d73130f96f578061 Mon Sep 17 00:00:00 2001
+From: wangyize <wangyize7@huawei.com>
+Date: Fri, 23 Oct 2026 15:23:32 +0800
+Subject: [PATCH 5/6] Sync batch register definitions to QEMU headers
+
+Add kvm_regs_batch struct, KVM_GET_REGS_BATCH, KVM_SET_REGS_BATCH ioctls,
+and KVM_CAP_ARM_REGS_BATCH capability to QEMU vendored kernel headers.
+
+Signed-off-by: Chuan Zheng <zhengchuan@huawei.com>
+Signed-off-by: Yize Wang <wangyize7@huawei.com>
+---
+ linux-headers/linux/kvm.h | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/linux-headers/linux/kvm.h b/linux-headers/linux/kvm.h
+index 6992e09c846..5168f4d5de2 100644
+--- a/linux-headers/linux/kvm.h
++++ b/linux-headers/linux/kvm.h
+@@ -23,6 +23,8 @@
+  */
+ #define __KVM_HAVE_GUEST_DEBUG
+ 
++#define KVM_CAP_ARM_REGS_BATCH 802
++
+ /* for KVM_SET_USER_MEMORY_REGION */
+ struct kvm_userspace_memory_region {
+ 	__u32 slot;
+@@ -1155,6 +1157,12 @@ struct kvm_one_reg {
+ 	__u64 addr;
+ };
+ 
++struct kvm_regs_batch {
++	__u64 n;
++	__u64 padding;
++	struct kvm_one_reg regs[];
++};
++
+ #define KVM_MSI_VALID_DEVID	(1U << 0)
+ struct kvm_msi {
+ 	__u32 address_lo;
+@@ -1885,4 +1893,6 @@ struct kvm_arm_set_vdomain {
+ 
+ #define KVM_ARM_VCPU_SET_VDOMAIN	_IOW(KVMIO, 0xd8, struct kvm_arm_set_vdomain)
+ 
++#define KVM_GET_REGS_BATCH	_IOWR(KVMIO, 0xd7, struct kvm_regs_batch)
++#define KVM_SET_REGS_BATCH	_IOW(KVMIO,  0xd8, struct kvm_regs_batch)
+ #endif /* __LINUX_KVM_H */
+-- 
+2.50.1 (Apple Git-155)
+

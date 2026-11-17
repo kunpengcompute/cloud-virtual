@@ -1,0 +1,72 @@
+From 1887f6be768fa4a52c1b29f391b292a3ce6e8000 Mon Sep 17 00:00:00 2001
+From: wangyize <wangyize7@huawei.com>
+Date: Mon, 16 Nov 2026 17:00:06 +0800
+Subject: [PATCH 3/3] Documentation: Add description to arm-vgic-v3.rst
+
+kunpeng inclusion
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10180
+
+-------------------------------------------------
+
+Add the description of KVM_DEV_ARM_VGIC_GRP_BATCH_REGS and
+kvm_dev_arm_vgic_batch_entry to the arm-vgic-v3.rst file.
+
+Signed-off-by: Yize Wang <wangyize7@huawei.com>
+---
+ .../virt/kvm/devices/arm-vgic-v3.rst          | 41 +++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/Documentation/virt/kvm/devices/arm-vgic-v3.rst b/Documentation/virt/kvm/devices/arm-vgic-v3.rst
+index 51e5e5762571..ef175584ae2a 100644
+--- a/Documentation/virt/kvm/devices/arm-vgic-v3.rst
++++ b/Documentation/virt/kvm/devices/arm-vgic-v3.rst
+@@ -289,3 +289,44 @@ Groups:
+     -EINVAL  vINTID is not multiple of 32 or info field is
+ 	     not VGIC_LEVEL_INFO_LINE_LEVEL
+     =======  =============================================
++
++KVM_DEV_ARM_VGIC_GRP_BATCH_REGS
++   Attributes:
++
++    The attr field of kvm_device_attr encodes the number of entries in the
++    batch (a __u32 count, 1 to KVM_DEV_ARM_VGIC_BATCH_MAX).
++
++    kvm_device_attr.addr points to an array of kvm_dev_arm_vgic_batch_entry
++    structures, each describing a single register access::
++
++      struct kvm_dev_arm_vgic_batch_entry {
++          __u32 group;   /* KVM_DEV_ARM_VGIC_GRP_* */
++          __u64 attr;    /* register-specific attribute (mpidr|offset, instr, ...) */
++          __u32 val;     /* value read or to be written */
++      };
++
++    The group and attr fields have the same encoding as the corresponding
++    fields of kvm_device_attr for the single-register access groups
++    (GRP_DIST_REGS, GRP_REDIST_REGS, GRP_CPU_SYSREGS, GRP_LEVEL_INFO).
++
++    On write (KVM_SET_DEVICE_ATTR), the kernel writes val to each register
++    identified by group/attr.  On read (KVM_GET_DEVICE_ATTR), the kernel
++    reads each register and stores the result in val.
++
++    Processing stops at the first entry that returns an error; the error
++    code is returned to userspace.  Entries after the failing one are not
++    processed.
++
++    The kernel acquires the necessary locks (kvm->lock, all vCPU mutexes,
++    and config_lock) once for the entire batch, avoiding the per-entry
++    lock/unlock overhead of individual KVM_GET/SET_DEVICE_ATTR calls.  This
++    is primarily intended to reduce syscall overhead during live migration.
++
++  Errors:
++
++    =======  =====================================================
++    -EINVAL  Count is 0 or exceeds KVM_DEV_ARM_VGIC_BATCH_MAX
++    -EFAULT  Invalid user pointer for the entries array
++    -EBUSY   One or more VCPUs are running (could not acquire locks)
++    -ENXIO   An entry's group/attribute is not supported
++    =======  =====================================================
+\ No newline at end of file
+-- 
+2.50.1 (Apple Git-155)
+

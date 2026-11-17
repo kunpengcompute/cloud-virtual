@@ -1,0 +1,133 @@
+From 10710ce46d742b4861c824357841acf6a43270d3 Mon Sep 17 00:00:00 2001
+From: wangyize <wangyize7@huawei.com>
+Date: Fri, 23 Oct 2026 11:14:48 +0800
+Subject: [PATCH 2/3] KVM: arm64: add KVM_GET_REGS_BATCH/KVM_SET_REGS_BATCH
+ ioctls
+
+kunpeng inclusion
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10180
+
+-------------------------------------------------
+
+Add batch register access ioctls to reduce syscall overhead during
+ARM64 live migration. Previously, QEMU issued one KVM_GET_ONE_REG
+or KVM_SET_ONE_REG ioctl per register (~200 per vCPU), causing excessive
+context switch overhead especially with large vCPU counts.
+
+The new KVM_GET_REGS_BATCH/KVM_SET_REGS_BATCH ioctls accept a kvm_regs_batch
+struct containing an array of kvm_one_reg entries. The kernel internally
+loops over the array, reusing the existing kvm_arm_get_reg()/kvm_arm_set_reg()
+dispatch functions, so no register access logic is duplicated.
+
+KVM_CAP_ARM_REGS_BATCH (802) is advertised for userspace to probe batch support.
+Old kernels that don't support this capability will cause QEMU to fall back to
+the one-by-one path automatically.
+
+Signed-off-by: Chuan Zheng <zhengchuan@huawei.com>
+Signed-off-by: Yize Wang <wangyize7@huawei.com>
+---
+ arch/arm64/kvm/arm.c     | 46 ++++++++++++++++++++++++++++++++++++++++
+ include/uapi/linux/kvm.h | 10 +++++++++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
+index 8c7ebba9a42f..2cea4a28bf20 100644
+--- a/arch/arm64/kvm/arm.c
++++ b/arch/arm64/kvm/arm.c
+@@ -708,6 +708,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 	case KVM_CAP_ARM_RME:
+ 		r = static_key_enabled(&kvm_rme_is_available);
+ 		break;
++	case KVM_CAP_ARM_REGS_BATCH:
++		r = 1;
++		break;
+ 	default:
+ 		r = 0;
+ 	}
+@@ -2540,6 +2543,49 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
+ 
+ 		return kvm_arm_vcpu_set_vdomain(vcpu, &vdomain);
+ 	}
++	case KVM_GET_REGS_BATCH:
++	case KVM_SET_REGS_BATCH: {
++		struct kvm_regs_batch __user *user_batch = argp;
++		struct kvm_regs_batch batch;
++		u64 i;
++
++		r = -ENOEXEC;
++		if (unlikely(!kvm_vcpu_initialized(vcpu)))
++			break;
++
++		r = -EFAULT;
++		if (copy_from_user(&batch, user_batch, sizeof(batch)))
++			break;
++
++		r = -EINVAL;
++		if (batch.padding)
++			break;
++
++		if (kvm_check_request(KVM_REQ_VCPU_RESET, vcpu))
++			kvm_reset_vcpu(vcpu);
++
++		if (batch.n == 0 || batch.n > KVM_DEV_ARM_VGIC_BATCH_MAX)
++			break;
++
++		/* Traverse the batch register list */
++		for (i = 0; i < batch.n; i++) {
++			struct kvm_one_reg reg;
++
++			if (copy_from_user(&reg, &user_batch->regs[i], sizeof(reg))) {
++				r = -EFAULT;
++				break;
++			}
++
++			if (ioctl == KVM_SET_REGS_BATCH)
++				r = kvm_arm_set_reg(vcpu, &reg);
++			else
++				r = kvm_arm_get_reg(vcpu, &reg);
++
++			if (r)
++				break;
++		}
++		break;
++	}
+ 	default:
+ 		r = -EINVAL;
+ 	}
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 7d1a03393523..e292324f1008 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1321,6 +1321,7 @@ struct kvm_ppc_resize_hpt {
+ #define KVM_CAP_ARM_VIRT_MSI_BYPASS 799
+ #define KVM_CAP_ARM_HISI_PVTIMER_STATUS 800
+ #define KVM_CAP_ARM_TIMER_EARLY_INJECT 801
++#define KVM_CAP_ARM_REGS_BATCH 802
+ 
+ #ifdef KVM_CAP_IRQ_ROUTING
+ 
+@@ -1482,6 +1483,12 @@ struct kvm_one_reg {
+ 	__u64 addr;
+ };
+ 
++struct kvm_regs_batch {
++	__u64 n;
++	__u64 padding;
++	struct kvm_one_reg regs[];
++};
++
+ #define KVM_MSI_VALID_DEVID	(1U << 0)
+ struct kvm_msi {
+ 	__u32 address_lo;
+@@ -2372,4 +2379,7 @@ struct kvm_arm_set_vdomain {
+ 
+ #define KVM_ARM_VCPU_SET_VDOMAIN	_IOW(KVMIO, 0xd8, struct kvm_arm_set_vdomain)
+ 
++#define KVM_GET_REGS_BATCH	_IOWR(KVMIO, 0xd7, struct kvm_regs_batch)
++#define KVM_SET_REGS_BATCH	_IOW(KVMIO,  0xd8, struct kvm_regs_batch)
++
+ #endif /* __LINUX_KVM_H */
+-- 
+2.50.1 (Apple Git-155)
+
