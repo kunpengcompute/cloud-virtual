@@ -27,7 +27,7 @@
 | OS | openEuler 24.03 LTS SP3 |
 | libvirt | 9.10.0（yum源） |
 | QEMU | 8.2.0-93及以上（yum源） |
-| edk2 |202308-53（SP4 yum源上，后续回合SP3）|
+| edk2 |202308-51（yum源）|
 
 ## 软件约束
 
@@ -80,7 +80,7 @@
 1. 启动虚拟机，其中\<vm_name>表示在虚拟机xml文件中定义的虚拟机实际的名称。
 
     ```bash
-    virsh create <vm_name>
+    virsh create <vm_name>.xml
     ```
 
 2. 获取虚拟机对应的QEMU进程号。
