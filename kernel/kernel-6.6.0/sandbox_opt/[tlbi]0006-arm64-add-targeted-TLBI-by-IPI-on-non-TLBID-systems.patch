@@ -1,0 +1,697 @@
+From f968037ce5a0acb313a5a92cf822ec99f81681b3 Mon Sep 17 00:00:00 2001
+From: libin <huawei.libin@huawei.com>
+Date: Tue, 17 Nov 2026 15:13:19 +0800
+Subject: [PATCH] arm64: add targeted TLBI by IPI on non-TLBID systems
+
+On systems without FEAT_TLBID, broadcast user-ASID TLB invalidation
+also interrupts CPUs that never used the target mm.
+
+Add the optional CONFIG_ARM64_TLBI_IPI feature. mm_cpumask() is always
+tracked; when enabled at runtime through arm64_tlbi_ipi.flags or the
+disable_tlbflush_is= boot option, user-ASID range, page and mm flushes
+are replaced by local TLBIs on the CPUs in mm_cpumask(), sent by IPI.
+Flushes that would target more than arm64_tlbi_ipi.max_targets CPUs,
+run with IRQs disabled or concern init_mm keep the broadcast, and
+systems with FEAT_TLBID keep the existing TLBIP path. Non-zero flags
+are only accepted on a VHE host; flag 0x80 is a negative test mode that
+deliberately breaks invalidation.
+
+CONFIG_ARM64_TLBI_IPI and the runtime flags default to disabled.
+
+Signed-off-by: libin <huawei.libin@huawei.com>
+---
+ arch/arm64/Kconfig                   |  12 +
+ arch/arm64/include/asm/mmu_context.h |  24 +-
+ arch/arm64/include/asm/tlbflush.h    |  39 ++-
+ arch/arm64/include/asm/tlbi_ipi.h    |  49 ++++
+ arch/arm64/kernel/smp.c              |   2 +-
+ arch/arm64/mm/Makefile               |   2 +
+ arch/arm64/mm/context.c              |   6 +
+ arch/arm64/mm/tlbi-ipi.c             | 372 +++++++++++++++++++++++++++
+ 8 files changed, 492 insertions(+), 14 deletions(-)
+ create mode 100644 arch/arm64/include/asm/tlbi_ipi.h
+ create mode 100644 arch/arm64/mm/tlbi-ipi.c
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 50146c8..03e3b8d 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2892,3 +2892,15 @@ source "drivers/acpi/Kconfig"
+ source "arch/arm64/kvm/Kconfig"
+ 
+ source "arch/arm64/mm/Kconfig"
++
++config ARM64_TLBI_IPI
++	bool "Targeted host TLB invalidation by IPI (experiment)"
++	depends on ARM64 && SMP
++	default n
++	help
++	  Track mm_cpumask() and optionally replace broadcast user-ASID TLB
++	  invalidation with local TLBIs on the CPUs that used the mm, sent by
++	  IPI, on systems without FEAT_TLBID.  On systems with FEAT_TLBID the
++	  domain/TLBIP path is left untouched.  Selected at runtime with
++	  arm64_tlbi_ipi.flags or the disable_tlbflush_is= boot option; the
++	  default keeps broadcasts.
+diff --git a/arch/arm64/include/asm/mmu_context.h b/arch/arm64/include/asm/mmu_context.h
+index a6fb325..dfb7dbe 100644
+--- a/arch/arm64/include/asm/mmu_context.h
++++ b/arch/arm64/include/asm/mmu_context.h
+@@ -25,6 +25,17 @@
+ #include <asm/sysreg.h>
+ #include <asm/tlbflush.h>
+ 
++#ifdef CONFIG_ARM64_TLBI_IPI
++DECLARE_PER_CPU(struct mm_struct *, arm64_tlbi_ipi_lazy_mm);
++/* The lazy mm left mm_cpumask(): TTBR0 stays reserved until switch_mm(). */
++static inline bool arm64_tlbi_ipi_lazy_dropped(struct mm_struct *mm)
++{
++	return unlikely(__this_cpu_read(arm64_tlbi_ipi_lazy_mm) == mm);
++}
++#else
++static inline bool arm64_tlbi_ipi_lazy_dropped(struct mm_struct *mm) { return false; }
++#endif
++
+ extern bool rodata_full;
+ 
+ static inline void contextidr_thread_switch(struct task_struct *next)
+@@ -106,7 +117,8 @@ static inline void cpu_uninstall_idmap(void)
+ 	local_flush_tlb_all();
+ 	cpu_set_default_tcr_t0sz();
+ 
+-	if (mm != &init_mm && !system_uses_ttbr0_pan())
++	if (mm != &init_mm && !system_uses_ttbr0_pan() &&
++	    !arm64_tlbi_ipi_lazy_dropped(mm))
+ 		cpu_switch_mm(mm->pgd, mm);
+ }
+ 
+@@ -241,6 +253,10 @@ enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
+ 	 * zero page.
+ 	 */
+ 	update_saved_ttbr0(tsk, &init_mm);
++#ifdef CONFIG_ARM64_TLBI_IPI
++	if (arm64_tlbi_ipi_test(ARM64_TLBI_IPI_LAZY))
++		arm64_tlbi_ipi_enter_lazy(mm);
++#endif
+ }
+ 
+ static inline void __switch_mm(struct mm_struct *next)
+@@ -261,8 +277,12 @@ static inline void
+ switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	  struct task_struct *tsk)
+ {
+-	if (prev != next)
++	if (prev != next || arm64_tlbi_ipi_lazy_dropped(next))
+ 		__switch_mm(next);
++#ifdef CONFIG_ARM64_TLBI_IPI
++	if (prev != next && arm64_tlbi_ipi_test(ARM64_TLBI_IPI_SWITCH))
++		arm64_tlbi_ipi_switch_out(prev);
++#endif
+ 
+ 	/*
+ 	 * Update the saved TTBR0_EL1 of the scheduled-in task as the previous
+diff --git a/arch/arm64/include/asm/tlbflush.h b/arch/arm64/include/asm/tlbflush.h
+index 5ccc098..d145280 100644
+--- a/arch/arm64/include/asm/tlbflush.h
++++ b/arch/arm64/include/asm/tlbflush.h
+@@ -17,6 +17,7 @@
+ #include <asm/cputype.h>
+ #include <asm/mmu.h>
+ #include <asm/tlbid.h>
++#include <asm/tlbi_ipi.h>
+ 
+ /*
+  * Raw TLBI operations.
+@@ -317,11 +318,13 @@ static inline void flush_tlb_mm(struct mm_struct *mm)
+ 		asid = __TLBI_VADDR(0, ASID(mm));
+ 		__tlbi(aside1, asid);
+ 		__tlbi_user(aside1, asid);
+-	} else if (scope == TLB_FLUSH_SCOPE_BROADCAST) {
++	} else if (scope == TLB_FLUSH_SCOPE_BROADCAST &&
++		   !(arm64_tlbi_ipi_test(ARM64_TLBI_IPI_MM) &&
++		     arm64_tlbi_ipi_mm(mm))) {
+ 		asid = __TLBI_VADDR(0, ASID(mm));
+ 		__tlbi(aside1is, asid);
+ 		__tlbi_user(aside1is, asid);
+-	} else {
++	} else if (scope == TLB_FLUSH_SCOPE_DOMAIN) {
+ 		domain = pick_best_domain(mm_cpumask(mm));
+ 		asid = __TLBI_DOMAIN(ASID(mm), domain);
+ 		__tlbi(aside1is, asid);
+@@ -611,10 +614,10 @@ static inline bool __flush_tlb_range_limit_excess(unsigned long start,
+  * instructions, sparing the CPUs outside of it from having to process the
+  * broadcast.
+  */
+-static inline void __flush_tlb_range_nosync(struct mm_struct *mm,
+-					    unsigned long start, unsigned long end,
+-					    unsigned long stride, bool last_level,
+-					    int tlb_level)
++static inline void ___flush_tlb_range_nosync(struct mm_struct *mm,
++					     unsigned long start, unsigned long end,
++					     unsigned long stride, bool last_level,
++					     int tlb_level, bool ipi)
+ {
+ 	unsigned long asid, pages, flags;
+ 	int domain, scope;
+@@ -643,14 +646,17 @@ static inline void __flush_tlb_range_nosync(struct mm_struct *mm,
+ 			__flush_tlb_range_domain_op(vae1is, rvae1is,
+ 						    start, pages, stride, asid, domain,
+ 						    tlb_level);
+-	} else if (scope == TLB_FLUSH_SCOPE_BROADCAST) {
++	} else if (scope == TLB_FLUSH_SCOPE_BROADCAST &&
++		   !(ipi && arm64_tlbi_ipi_test(ARM64_TLBI_IPI_RANGE) &&
++		     arm64_tlbi_ipi_range(mm, start, pages, stride, last_level,
++					  tlb_level))) {
+ 		if (last_level)
+ 			__flush_tlb_range_op(vale1is, start, pages, stride,
+ 					     asid, tlb_level, true);
+ 		else
+ 			__flush_tlb_range_op(vae1is, start, pages, stride,
+ 					     asid, tlb_level, true);
+-	} else {
++	} else if (scope == TLB_FLUSH_SCOPE_LOCAL) {
+ 		if (last_level)
+ 			__flush_tlb_range_op(vale1, start, pages, stride,
+ 					     asid, tlb_level, true);
+@@ -663,6 +669,14 @@ static inline void __flush_tlb_range_nosync(struct mm_struct *mm,
+ 	mmu_notifier_arch_invalidate_secondary_tlbs(mm, start, end);
+ }
+ 
++static inline void __flush_tlb_range_nosync(struct mm_struct *mm,
++					    unsigned long start, unsigned long end,
++					    unsigned long stride, bool last_level,
++					    int tlb_level)
++{
++	___flush_tlb_range_nosync(mm, start, end, stride, last_level, tlb_level, true);
++}
++
+ static inline void __flush_tlb_range(struct vm_area_struct *vma,
+ 				     unsigned long start, unsigned long end,
+ 				     unsigned long stride, bool last_level,
+@@ -703,10 +717,12 @@ static inline void __flush_tlb_page_nosync(struct mm_struct *mm,
+ 	} else {
+ 		unsigned long addr = __TLBI_VADDR(uaddr, asid);
+ 
+-		if (scope == TLB_FLUSH_SCOPE_BROADCAST) {
++		if (scope == TLB_FLUSH_SCOPE_BROADCAST &&
++		    !(arm64_tlbi_ipi_test(ARM64_TLBI_IPI_PAGE) &&
++		      arm64_tlbi_ipi_page(mm, uaddr))) {
+ 			__tlbi(vale1is, addr);
+ 			__tlbi_user(vale1is, addr);
+-		} else {
++		} else if (scope == TLB_FLUSH_SCOPE_LOCAL) {
+ 			__tlbi(vale1, addr);
+ 			__tlbi_user(vale1, addr);
+ 		}
+@@ -767,7 +783,8 @@ static inline void __flush_tlb_kernel_pgtable(unsigned long kaddr)
+ static inline void arch_tlbbatch_add_pending(struct arch_tlbflush_unmap_batch *batch,
+ 		struct mm_struct *mm, unsigned long start, unsigned long end)
+ {
+-	__flush_tlb_range_nosync(mm, start, end, PAGE_SIZE, true, 3);
++	/* Deferred completion (arch_tlbbatch_flush()) needs broadcast TLBIs. */
++	___flush_tlb_range_nosync(mm, start, end, PAGE_SIZE, true, 3, false);
+ }
+ 
+ #ifdef CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP
+diff --git a/arch/arm64/include/asm/tlbi_ipi.h b/arch/arm64/include/asm/tlbi_ipi.h
+new file mode 100644
+index 0000000..5789ff9
+--- /dev/null
++++ b/arch/arm64/include/asm/tlbi_ipi.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ASM_TLBI_IPI_H
++#define __ASM_TLBI_IPI_H
++#include <linux/compiler.h>
++#include <linux/types.h>
++
++struct mm_struct;
++
++/* Bit values follow the flag order of the disable_tlbflush_is= boot option. */
++#define ARM64_TLBI_IPI_RANGE	0x01
++#define ARM64_TLBI_IPI_PAGE	0x02
++#define ARM64_TLBI_IPI_SWITCH	0x04
++#define ARM64_TLBI_IPI_MM	0x08
++#define ARM64_TLBI_IPI_LAZY	0x10
++/* Test only, deliberately unsafe: flush the calling CPU alone (negative control). */
++#define ARM64_TLBI_IPI_BROKEN	0x80
++
++#ifdef CONFIG_ARM64_TLBI_IPI
++extern unsigned int arm64_tlbi_ipi_flags;
++
++static __always_inline bool arm64_tlbi_ipi_test(unsigned int flag)
++{
++	return unlikely(READ_ONCE(arm64_tlbi_ipi_flags) & flag);
++}
++
++bool arm64_tlbi_ipi_mm(struct mm_struct *mm);
++bool arm64_tlbi_ipi_page(struct mm_struct *mm, unsigned long uaddr);
++bool arm64_tlbi_ipi_range(struct mm_struct *mm, unsigned long start,
++			  unsigned long pages, unsigned long stride,
++			  bool last_level, int tlb_level);
++void arm64_tlbi_ipi_new_asid(struct mm_struct *mm);
++void arm64_tlbi_ipi_track(struct mm_struct *mm);
++void arm64_tlbi_ipi_switch_out(struct mm_struct *prev);
++void arm64_tlbi_ipi_enter_lazy(struct mm_struct *mm);
++#else
++static inline bool arm64_tlbi_ipi_test(unsigned int flag) { return false; }
++static inline bool arm64_tlbi_ipi_mm(struct mm_struct *mm) { return false; }
++static inline bool arm64_tlbi_ipi_page(struct mm_struct *mm, unsigned long uaddr)
++{
++	return false;
++}
++static inline bool arm64_tlbi_ipi_range(struct mm_struct *mm, unsigned long start,
++					unsigned long pages, unsigned long stride,
++					bool last_level, int tlb_level)
++{
++	return false;
++}
++#endif
++#endif
+diff --git a/arch/arm64/kernel/smp.c b/arch/arm64/kernel/smp.c
+index 4290231..e386d30 100644
+--- a/arch/arm64/kernel/smp.c
++++ b/arch/arm64/kernel/smp.c
+@@ -351,7 +351,7 @@ void arch_cpuhp_cleanup_dead_cpu(unsigned int cpu)
+ 
+ 	pr_debug("CPU%u: shutdown\n", cpu);
+ 
+-	if (system_supports_tlbid())
++	if (system_supports_tlbid() || IS_ENABLED(CONFIG_ARM64_TLBI_IPI))
+ 		clear_tasks_mm_cpumask(cpu);
+ 
+ 	/*
+diff --git a/arch/arm64/mm/Makefile b/arch/arm64/mm/Makefile
+index 9f98ed2..9458608 100644
+--- a/arch/arm64/mm/Makefile
++++ b/arch/arm64/mm/Makefile
+@@ -17,3 +17,5 @@ KASAN_SANITIZE_physaddr.o	+= n
+ obj-$(CONFIG_KASAN)		+= kasan_init.o
+ KASAN_SANITIZE_kasan_init.o	:= n
+ obj-$(CONFIG_PFN_RANGE_ALLOC)	+= pfn_range_alloc.o
++
++obj-$(CONFIG_ARM64_TLBI_IPI)	+= tlbi-ipi.o
+diff --git a/arch/arm64/mm/context.c b/arch/arm64/mm/context.c
+index ce314cb..b3e804f 100644
+--- a/arch/arm64/mm/context.c
++++ b/arch/arm64/mm/context.c
+@@ -212,6 +212,9 @@ static u64 new_context(struct mm_struct *mm)
+ set_asid:
+ 	__set_bit(asid, asid_map);
+ 	cur_idx = asid;
++#ifdef CONFIG_ARM64_TLBI_IPI
++	arm64_tlbi_ipi_new_asid(mm);
++#endif
+ 	return asid2ctxid(asid, generation);
+ }
+ 
+@@ -263,6 +266,9 @@ void check_and_switch_context(struct mm_struct *mm)
+ switch_mm_fastpath:
+ 
+ 	arm64_apply_bp_hardening();
++#ifdef CONFIG_ARM64_TLBI_IPI
++	arm64_tlbi_ipi_track(mm);
++#endif
+ 
+ 	if (system_supports_tlbid())
+ 		cpumask_set_cpu(cpu, mm_cpumask(mm));
+diff --git a/arch/arm64/mm/tlbi-ipi.c b/arch/arm64/mm/tlbi-ipi.c
+new file mode 100644
+index 0000000..764ebc8
+--- /dev/null
++++ b/arch/arm64/mm/tlbi-ipi.c
+@@ -0,0 +1,372 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Targeted host stage-1 TLB invalidation.
++ *
++ * Follows Fujitsu's disable_tlbflush_is proposal (LKML, 2019), which is not
++ * merged upstream.
++ * Without DVM broadcast filtering every TLBI ...IS costs system-wide; when
++ * enabled, user-ASID flushes run local TLBIs by IPI on mm_cpumask() CPUs.
++ *
++ * mm_cpumask() holds every CPU that may have TLB entries for the current
++ * ASID of the mm.  A CPU sets its bit before it can use the ASID
++ * (check_and_switch_context()); only the CPU itself clears it, after it has
++ * stopped using the ASID and invalidated it locally (switch and lazy modes).
++ * A newly allocated ASID starts with an empty mask: entries tagged with the
++ * old one are removed by the rollover flush before that ASID is reused.
++ * Tracking is always on, so the flags can be changed at runtime.
++ *
++ * Complementary to FEAT_TLBID: on systems that support it the
++ * domain/TLBIP path in flush_tlb_begin() is better than IPI (no target CPU
++ * has to leave the guest), so every entry point here returns early and this
++ * code only serves systems that would otherwise broadcast.
++ */
++#include <linux/cpumask.h>
++#include <linux/init.h>
++#include <linux/iommu.h>
++#include <linux/irqflags.h>
++#include <linux/moduleparam.h>
++#include <linux/percpu.h>
++#include <linux/smp.h>
++#include <linux/string.h>
++#include <asm/mmu_context.h>
++#include <asm/tlbflush.h>
++#include <asm/tlbid.h>
++#include <asm/virt.h>
++
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "arm64_tlbi_ipi."
++
++unsigned int arm64_tlbi_ipi_flags __read_mostly;
++
++/*
++ * Host only: the flags stay 0 unless the kernel runs at EL2 (VHE).  In a
++ * guest, IPIs trap to the hypervisor and HCR_EL2.FB upgrades the local TLBIs
++ * (including those of the switch and lazy exits) to broadcasts, so every
++ * mode would be slower than the plain broadcast it replaces.
++ */
++static bool flags_allowed(unsigned int flags)
++{
++	if (!flags || is_kernel_in_hyp_mode())
++		return true;
++	pr_warn_once("arm64_tlbi_ipi: not a VHE host, keeping broadcast TLBIs\n");
++	return false;
++}
++
++static int flags_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int flags;
++	int ret = kstrtouint(val, 0, &flags);
++
++	if (ret)
++		return ret;
++	if (!flags_allowed(flags))
++		return -EOPNOTSUPP;
++	WRITE_ONCE(arm64_tlbi_ipi_flags, flags);
++	return 0;
++}
++
++static const struct kernel_param_ops flags_ops = {
++	.set = flags_set,
++	.get = param_get_uint,
++};
++module_param_cb(flags, &flags_ops, &arm64_tlbi_ipi_flags, 0644);
++MODULE_PARM_DESC(flags, "0x1 range, 0x2 page, 0x4 switch, 0x8 mm, 0x10 lazy, 0x80 broken (test only)");
++static bool stats;
++module_param(stats, bool, 0644);
++MODULE_PARM_DESC(stats, "Count requests and targets");
++/* An mm_cpumask() heavier than this (0: no limit) uses the broadcast instead. */
++static unsigned int max_targets = 16;
++module_param(max_targets, uint, 0644);
++MODULE_PARM_DESC(max_targets, "Broadcast when a flush would IPI more CPUs (0: no limit)");
++
++DEFINE_PER_CPU(struct mm_struct *, arm64_tlbi_ipi_lazy_mm);
++
++enum ipi_stat {
++	REQ_PAGE, REQ_RANGE, REQ_MM, TARGETS, SELF, FALLBACK,
++	TRACK, SWITCH_DROP, LAZY_DROP, LAZY_RELOAD, FALLBACK_TARGETS, FALLBACK_TLBID,
++	NR_IPI_STATS
++};
++
++static DEFINE_PER_CPU(u64 [NR_IPI_STATS], ipi_stats);
++static const char * const stat_names[] = {
++	"page", "range", "mm", "targets", "self", "fallback",
++	"track", "switch_drop", "lazy_drop", "lazy_reload", "fallback_targets",
++	"fallback_tlbid"
++};
++
++static void count(enum ipi_stat stat, unsigned int n)
++{
++	if (READ_ONCE(stats))
++		this_cpu_add(ipi_stats[stat], n);
++}
++
++static int report_get(char *buf, const struct kernel_param *kp)
++{
++	int i, cpu, len = 0;
++
++	for (i = 0; i < NR_IPI_STATS; i++) {
++		u64 sum = 0;
++
++		for_each_possible_cpu(cpu)
++			sum += per_cpu(ipi_stats, cpu)[i];
++		len += sysfs_emit_at(buf, len, "%s%s=%llu", i ? " " : "",
++				     stat_names[i], sum);
++	}
++	return len + sysfs_emit_at(buf, len, "\n");
++}
++
++static const struct kernel_param_ops report_ops = { .get = report_get };
++module_param_cb(report, &report_ops, NULL, 0444);
++
++/* Boot option: disable_tlbflush_is=range,page,switch,mm,lazy */
++static int __init disable_tlbflush_is_setup(char *str)
++{
++	static const char * const names[] = { "range", "page", "switch", "mm", "lazy" };
++	unsigned int flags = 0;
++	char *tok;
++	int i;
++
++	while ((tok = strsep(&str, ","))) {
++		for (i = 0; i < ARRAY_SIZE(names); i++)
++			if (!strcmp(tok, names[i]))
++				break;
++		if (i == ARRAY_SIZE(names)) {
++			pr_warn("disable_tlbflush_is: unknown flag '%s'\n", tok);
++			return 0;
++		}
++		flags |= 1U << i;
++	}
++	if (!flags_allowed(flags))
++		return 0;
++	arm64_tlbi_ipi_flags = flags;
++	pr_info("disable_tlbflush_is: flags 0x%x\n", flags);
++	return 0;
++}
++early_param("disable_tlbflush_is", disable_tlbflush_is_setup);
++
++/*
++ * FEAT_TLBID owns the problem when the hardware has it: flush_tlb_begin()
++ * already picks a domain for the mm_cpumask() and multicasts with TLBIP,
++ * which does not make the target CPUs leave the guest.  Only the systems
++ * that fall through to TLB_FLUSH_SCOPE_BROADCAST are ours.
++ */
++static bool tlbid_in_use(void)
++{
++	if (system_supports_tlbid()) {
++		count(FALLBACK_TLBID, 1);
++		return true;
++	}
++	return false;
++}
++
++static bool eligible(struct mm_struct *mm)
++{
++	/* smp_call_function() must not wait with IRQs disabled. */
++	if (mm == &init_mm || irqs_disabled() || tlbid_in_use()) {
++		if (mm == &init_mm || irqs_disabled())
++			count(FALLBACK, 1);
++		return false;
++	}
++	/*
++	 * Publish the PTE update to the table walkers and order it before
++	 * mm_cpumask() and the ASID sharing state are sampled.  Pairs with the
++	 * dsb in arm64_tlbi_ipi_track(): either we see a joining CPU's bit or
++	 * its walks see the new PTE.
++	 */
++	dsb(ish);
++	/*
++	 * An ASID shared with an IOMMU that snoops broadcast TLBIs (UMMU SVA
++	 * with BTM pins it with arm64_mm_context_get(); isolated binds leave
++	 * mm->iommu_mm unset) is only invalidated there by a broadcast.
++	 * Sampled after the dsb: a device bound later walks the new PTE.
++	 */
++	if (refcount_read(&mm->context.pinned) || mm_valid_pasid(mm)) {
++		count(FALLBACK, 1);
++		return false;
++	}
++	/* Sampled after the dsb; a broadcast reaches any CPU that joins later. */
++	if (READ_ONCE(max_targets) &&
++	    cpumask_weight_and(mm_cpumask(mm), cpu_online_mask) > READ_ONCE(max_targets)) {
++		count(FALLBACK_TARGETS, 1);
++		return false;
++	}
++	return true;
++}
++
++static void run(struct mm_struct *mm, smp_call_func_t func, void *info,
++		enum ipi_stat req)
++{
++	const struct cpumask *mask = mm_cpumask(mm);
++
++	if (READ_ONCE(stats)) {
++		count(req, 1);
++		count(TARGETS, cpumask_weight_and(mask, cpu_online_mask));
++		count(SELF, cpumask_test_cpu(raw_smp_processor_id(), mask));
++	}
++	if (arm64_tlbi_ipi_test(ARM64_TLBI_IPI_BROKEN)) {
++		/* Negative control for the stale-TLB tests: never use in production. */
++		preempt_disable();
++		if (cpumask_test_cpu(smp_processor_id(), mask)) {
++			unsigned long flags;
++
++			local_irq_save(flags);
++			func(info);
++			local_irq_restore(flags);
++		}
++		preempt_enable();
++		return;
++	}
++	on_each_cpu_mask(mask, func, info, true);
++}
++
++struct flush_args {
++	struct mm_struct *mm;
++	unsigned long start, pages, stride;
++	bool last_level;
++	int tlb_level;
++};
++
++/*
++ * The ASID is read on each target: a CPU in the mask is using (or used) the
++ * ASID it observed itself, which cannot be older than this read.
++ */
++static void ipi_flush_mm(void *info)
++{
++	unsigned long asid = __TLBI_VADDR(0, ASID((struct mm_struct *)info));
++
++	__tlbi(aside1, asid);
++	__tlbi_user(aside1, asid);
++	dsb(nsh);
++}
++
++static void ipi_flush_range(void *info)
++{
++	struct flush_args *a = info;
++	unsigned long asid = ASID(a->mm);
++
++	if (a->last_level)
++		__flush_tlb_range_op(vale1, a->start, a->pages, a->stride, asid,
++				     a->tlb_level, true);
++	else
++		__flush_tlb_range_op(vae1, a->start, a->pages, a->stride, asid,
++				     a->tlb_level, true);
++	dsb(nsh);
++}
++
++bool arm64_tlbi_ipi_mm(struct mm_struct *mm)
++{
++	if (!eligible(mm))
++		return false;
++	run(mm, ipi_flush_mm, mm, REQ_MM);
++	return true;
++}
++
++bool arm64_tlbi_ipi_page(struct mm_struct *mm, unsigned long uaddr)
++{
++	struct flush_args a = {
++		.mm = mm, .start = uaddr, .pages = 1, .stride = PAGE_SIZE,
++		.last_level = true, .tlb_level = 0,
++	};
++
++	if (!eligible(mm))
++		return false;
++	run(mm, ipi_flush_range, &a, REQ_PAGE);
++	return true;
++}
++
++bool arm64_tlbi_ipi_range(struct mm_struct *mm, unsigned long start,
++			  unsigned long pages, unsigned long stride,
++			  bool last_level, int tlb_level)
++{
++	struct flush_args a = {
++		.mm = mm, .start = start, .pages = pages, .stride = stride,
++		.last_level = last_level, .tlb_level = tlb_level,
++	};
++
++	if (!eligible(mm))
++		return false;
++	run(mm, ipi_flush_range, &a, REQ_RANGE);
++	return true;
++}
++
++/* new_context(): a fresh ASID, under cpu_asid_lock. */
++void arm64_tlbi_ipi_new_asid(struct mm_struct *mm)
++{
++	if (system_supports_tlbid())
++		return;
++	cpumask_clear(mm_cpumask(mm));
++	/* Before mm->context.id is published; fast-path joiners set bits after reading it. */
++	smp_wmb();
++}
++
++/* check_and_switch_context(), IRQs off: before the ASID is loaded. */
++void arm64_tlbi_ipi_track(struct mm_struct *mm)
++{
++	int cpu = smp_processor_id();
++
++	if (unlikely(__this_cpu_read(arm64_tlbi_ipi_lazy_mm))) {
++		if (__this_cpu_read(arm64_tlbi_ipi_lazy_mm) == mm)
++			count(LAZY_RELOAD, 1);
++		__this_cpu_write(arm64_tlbi_ipi_lazy_mm, NULL);
++	}
++	if (system_supports_tlbid())
++		return;
++	/* Test first: the mask cache line is shared by every CPU using the mm. */
++	if (cpumask_test_cpu(cpu, mm_cpumask(mm)))
++		return;
++	cpumask_set_cpu(cpu, mm_cpumask(mm));
++	/* Pairs with eligible(); a dsb, as table walks are not ordered by a dmb. */
++	dsb(ish);
++	count(TRACK, 1);
++}
++
++static void local_flush_asid(struct mm_struct *mm)
++{
++	unsigned long asid = __TLBI_VADDR(0, ASID(mm));
++
++	dsb(nshst);
++	__tlbi(aside1, asid);
++	__tlbi_user(aside1, asid);
++	dsb(nsh);
++}
++
++/* switch_mm(), after the next ASID is loaded: stop receiving flushes for prev. */
++void arm64_tlbi_ipi_switch_out(struct mm_struct *prev)
++{
++	int cpu = smp_processor_id();
++
++	if (prev == &init_mm || system_uses_ttbr0_pan() ||
++	    system_supports_tlbid() ||
++	    !cpumask_test_cpu(cpu, mm_cpumask(prev)))
++		return;
++	/*
++	 * Flushers that no longer see the bit skip this CPU; the prev ASID is
++	 * not in use here any more and is invalidated before it can be loaded
++	 * again.
++	 */
++	cpumask_clear_cpu(cpu, mm_cpumask(prev));
++	local_flush_asid(prev);
++	count(SWITCH_DROP, 1);
++}
++
++/*
++ * enter_lazy_tlb(): a kernel thread (or idle) keeps mm as active_mm.  Point
++ * TTBR0 at the reserved tables so no walk can allocate entries for the mm,
++ * then leave the mask: idle CPUs stop receiving flushes for it.  switch_mm()
++ * reloads the mm even if it is unchanged.
++ */
++void arm64_tlbi_ipi_enter_lazy(struct mm_struct *mm)
++{
++	int cpu = smp_processor_id();
++
++	if (mm == &init_mm || system_uses_ttbr0_pan() ||
++	    system_supports_tlbid() ||
++	    __this_cpu_read(arm64_tlbi_ipi_lazy_mm) == mm ||
++	    !cpumask_test_cpu(cpu, mm_cpumask(mm)))
++		return;
++	cpu_set_reserved_ttbr0();
++	__this_cpu_write(arm64_tlbi_ipi_lazy_mm, mm);
++	cpumask_clear_cpu(cpu, mm_cpumask(mm));
++	local_flush_asid(mm);
++	count(LAZY_DROP, 1);
++}
+-- 
+2.50.1 (Apple Git-155)
+
