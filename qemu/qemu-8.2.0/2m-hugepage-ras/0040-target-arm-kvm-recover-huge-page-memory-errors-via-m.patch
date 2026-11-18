@@ -1,0 +1,406 @@
+From 9fda5c2b21211d308262edb0307eb25cd071014d Mon Sep 17 00:00:00 2001
+From: lucky1e <lutong14@huawei.com>
+Date: Sat, 7 Nov 2026 10:37:16 +0800
+Subject: [PATCH 40/41] target/arm/kvm: recover huge page memory errors via
+ migration
+
+Wire the hugetlb-ras module into the ARM KVM SIGBUS handling, adapted
+to the upstream GHES multi-source framework (unlike the original
+arm-ras-2m-mmio-trap version, which built on a private GPIO source
+implementation):
+
+- kvm_arch_on_sigbus_vcpu() tries hugetlb_ras_handle() first: a SIGBUS
+  naming a shared hugetlbfs backed large page is taken over by the
+  recovery pipeline (migration on the listener thread), and the legacy
+  small-page handling below runs only for pages the module did not
+  claim.
+
+- The pre callback (listener thread, VM still running, no BQL) waits
+  up to 1s for the guest to acknowledge the previous error on both the
+  SEA and the GPIO source (acpi_ghes_error_pending()); a guest that
+  stopped consuming errors would make every further record fail, so a
+  timeout kills the VM.
+
+- The post callback (listener thread, BQL held, VM stopped) finishes
+  the notification after the migration: an AR vCPU that itself
+  consumed the damaged sub page gets the CPER recorded on the
+  synchronous source (acpi_ghes_memory_errors(), SYNC) and the SEA
+  injected via run_on_cpu(); any other case (AO, or a collateral AR on
+  a healthy sub page) is recorded once on the GPIO source - recording
+  also rings the GED error event through the notifier chain, so no
+  separate notification call exists here.  Recording the GPIO source
+  requires the multi-source HEST layout (use_hest_addr); on the legacy
+  layout the poison trap still keeps later consumers safe, only the
+  proactive offline hint is skipped.  A record failure after a
+  successful migration would silently feed the guest substituted
+  (zero-filled) data, so it kills the VM.
+
+- Poison trap consumption: the I/O region the recovery overlays on a
+  damaged slot's GPA exits to userspace as KVM_EXIT_MMIO; the callback
+  records the faulting PC and forces an exit, and
+  kvm_arm_ras_trap_sea_check() - called from kvm_arch_post_run() -
+  injects the SEA once KVM has completed the trapped instruction, with
+  the PC wound back so the guest's ELR names the consuming
+  instruction.  This reproduces the bare-metal "re-trap on every
+  consume" semantics without requiring CAP_SYS_ADMIN.
+
+Compared with the original branch, the per-page same-event SEA
+collapse tracking is gone: late duplicate signals of a recovered event
+are swallowed inside hugetlb_ras_handle() (the recovered-page
+registry), so the legacy path never sees them.
+---
+ target/arm/kvm.c     |   6 +
+ target/arm/kvm64.c   | 286 +++++++++++++++++++++++++++++++++++++++++++
+ target/arm/kvm_arm.h |  10 ++
+ 3 files changed, 302 insertions(+)
+
+diff --git a/target/arm/kvm.c b/target/arm/kvm.c
+index 6b435c1ebf5..98a258e33a0 100644
+--- a/target/arm/kvm.c
++++ b/target/arm/kvm.c
+@@ -1158,6 +1158,12 @@ MemTxAttrs kvm_arch_post_run(CPUState *cs, struct kvm_run *run)
+     ARMCPU *cpu;
+     uint32_t switched_level;
+ 
++    /*
++     * A vCPU that tripped a hugetlb-ras poison trap gets its SEA here,
++     * once KVM has completed the trapped instruction.
++     */
++    kvm_arm_ras_trap_sea_check(cs);
++
+     if (kvm_irqchip_in_kernel()) {
+         /*
+          * We only need to sync timer states with user-space interrupt
+diff --git a/target/arm/kvm64.c b/target/arm/kvm64.c
+index fb98e446067..690735f807f 100644
+--- a/target/arm/kvm64.c
++++ b/target/arm/kvm64.c
+@@ -33,6 +33,7 @@
+ #include "cpu-features.h"
+ #include "hw/acpi/acpi.h"
+ #include "hw/acpi/ghes.h"
++#include "sysemu/hugetlb-ras.h"
+ #include "hw/arm/virt.h"
+ #include "cpu-custom.h"
+ 
+@@ -1169,6 +1170,279 @@ static void kvm_inject_arm_sea(CPUState *c)
+     arm_cpu_do_interrupt(c);
+ }
+ 
++/*
++ * HugeTLB large page memory error recovery: KVM integration.
++ *
++ * The hugetlb-ras module (system/hugetlb-ras.c) migrates a poisoned
++ * large page to a fresh one on a listener thread; the callbacks below
++ * complete the guest-side notification:
++ *
++ * - the pre callback waits for the guest to acknowledge the previous
++ *   error (the GHES Read Ack handshake only completes while the guest
++ *   runs) before the VM is stopped for the migration;
++ * - the post callback records the CPER and delivers it: a vCPU that
++ *   itself consumed the poisoned sub page takes a SEA, everything else
++ *   goes through the asynchronous GPIO source plus the GED error event;
++ * - the trap callback delivers the SEA to a vCPU that later trips a
++ *   poison trap (the I/O region overlaid on the damaged sub page's GPA
++ *   by the recovery).
++ */
++
++/*
++ * The damaged slot HVA and GPA handed to kvm_arm_hugetlb_ras_inject()
++ * through run_on_cpu(); the caller waits for completion, so the stack
++ * copy stays valid.
++ */
++typedef struct RasSeaInjectArg {
++    void *slot;
++    hwaddr gpa;
++} RasSeaInjectArg;
++
++/*
++ * Run on the consuming vCPU thread (BQL held): record the error and
++ * inject the SEA, mirroring the regular BUS_MCEERR_AR handling.
++ */
++static void kvm_arm_hugetlb_ras_inject(CPUState *cpu, run_on_cpu_data data)
++{
++    RasSeaInjectArg *arg = data.host_ptr;
++    AcpiGhesState *ags = acpi_ghes_get_state();
++    ram_addr_t ram_addr;
++
++    kvm_cpu_synchronize_state(cpu);
++    /*
++     * Mark the page as notified so that a repeated SIGBUS for it only
++     * re-injects the SEA via the legacy path, instead of recording a
++     * duplicate CPER.
++     */
++    ram_addr = qemu_ram_addr_from_host(arg->slot);
++    if (ram_addr != RAM_ADDR_INVALID) {
++        kvm_hwpoison_page_notify(ram_addr);
++    }
++    if (ags && !acpi_ghes_memory_errors(ags, ACPI_HEST_SRC_ID_SYNC,
++                                        arg->gpa)) {
++        kvm_inject_arm_sea(cpu);
++    } else {
++        /*
++         * The listener already waited for the Read Ack slot before the
++         * migration, so a failure here means the guest stopped
++         * consuming errors.  The migrated page carries a zero-filled
++         * sub page in place of the poisoned one; running on without
++         * telling the guest would silently feed it substituted data.
++         * Kill the VM instead.
++         */
++        error_report("failed to record the error");
++        exit(1);
++    }
++}
++
++/*
++ * Called from the hugetlb-ras listener thread (BQL held) once the
++ * poisoned large page has been migrated; the listener itself kills the
++ * VM when the migration failed.
++ *
++ * @poisoned_addr names the truly damaged sub page discovered during the
++ * migration (the slot whose content could not be recovered).  It may
++ * differ from @fault_addr: when the host tears down a poisoned large
++ * page, accesses to *healthy* sub pages fault too, and whichever signal
++ * won the in-flight race may carry such a collateral address.
++ *
++ * For BUS_MCEERR_AR whose vCPU tripped on the damaged sub page itself,
++ * finish the handling by recording a CPER and injecting the SEA into
++ * that consuming vCPU.  In every other case (AO, or a collateral AR)
++ * nobody consumed the poison: there is no vCPU to take a synchronous
++ * exception, and since the page has been migrated the faulting vCPU
++ * simply re-executes successfully.  So record a CPER for the damaged
++ * sub page on the GPIO source (recording rings the GED error event via
++ * the notifier chain), letting the guest's ghes driver offline that
++ * sub page.
++ */
++static void kvm_arm_hugetlb_ras_post_cb(CPUState *cpu, int code,
++                                        void *fault_addr,
++                                        void *poisoned_addr,
++                                        hwaddr poisoned_gpa, bool migrated)
++{
++    size_t host_ps = qemu_real_host_page_size();
++    AcpiGhesState *ags = acpi_ghes_get_state();
++    ram_addr_t ram_addr;
++    bool consumed;
++
++    if (!ags) {
++        error_report("hugetlb-ras: large page %s, but no GHES present, "
++                     "guest not notified",
++                     migrated ? "migrated" : "migration failed");
++        return;
++    }
++
++    /* Without an observed damaged slot, report the faulting one. */
++    if (!poisoned_addr) {
++        poisoned_addr = (void *)((uintptr_t)fault_addr & ~(host_ps - 1));
++    }
++
++    consumed = ((uintptr_t)fault_addr & ~(host_ps - 1)) ==
++               (uintptr_t)poisoned_addr;
++    if (code == BUS_MCEERR_AR && cpu && consumed) {
++        RasSeaInjectArg arg = { poisoned_addr, poisoned_gpa };
++
++        /* run_on_cpu() is synchronous: the stack argument stays valid. */
++        run_on_cpu(cpu, kvm_arm_hugetlb_ras_inject,
++                   RUN_ON_CPU_HOST_PTR(&arg));
++        return;
++    }
++
++    /*
++     * No consumer: notify asynchronously through the GPIO source.
++     * poisoned_gpa comes from the caller: the damaged slot is carved
++     * out of the KVM memslots by the poison trap overlay, so it can no
++     * longer be resolved with kvm_physical_memory_addr_from_host().
++     */
++    if (!ags->use_hest_addr) {
++        /*
++         * The legacy single-source GHES layout has no GPIO error source,
++         * so there is no channel to tell the guest.  The poison trap
++         * still guards the damaged slot: every later guest access to it
++         * re-traps into a SEA, so nothing is silently consumed; the
++         * guest just does not learn to offline the slot proactively.
++         */
++        warn_report("hugetlb-ras: large page recovered, but the legacy "
++                    "GHES layout has no asynchronous error source, guest "
++                    "not notified");
++        return;
++    }
++    ram_addr = qemu_ram_addr_from_host(poisoned_addr);
++    if (ram_addr != RAM_ADDR_INVALID &&
++        !kvm_hwpoison_page_notify_ao(ram_addr)) {
++        /* The guest has already been told about this page. */
++        return;
++    }
++    if (acpi_ghes_memory_errors(ags, ACPI_HEST_SRC_ID_GPIO, poisoned_gpa)) {
++        /*
++         * The listener already waited for the GPIO Read Ack slot before
++         * the migration, so a failure here means the guest stopped
++         * consuming errors.  The migrated page carries a zero-filled
++         * sub page in place of the poisoned one; running on without
++         * telling the guest would silently feed it substituted data.
++         * Kill the VM instead.
++         */
++        error_report("failed to record the AO error");
++        exit(1);
++    }
++}
++
++#define RAS_ACK_WAIT_INTERVAL_US 1000
++#define RAS_ACK_WAIT_TIMEOUT_US  1000000
++
++/*
++ * Called from the hugetlb-ras listener thread before it stops the VM
++ * for the migration (BQL not held).  The GHES Read Ack register is a
++ * single-slot handshake per error source that only the running guest
++ * can complete, so wait here until the guest has acknowledged the
++ * previous error on *both* sources: the post-migration callback picks
++ * the SEA channel or the GPIO channel depending on whether the faulting
++ * vCPU actually consumed the poisoned sub page, which is only known
++ * after the migration.  While waiting, the poisoned page is still in
++ * place, so guest accesses to it simply fault; nothing can be silently
++ * consumed.
++ */
++static void kvm_arm_hugetlb_ras_pre_cb(CPUState *cpu, int code)
++{
++    AcpiGhesState *ags = acpi_ghes_get_state();
++    int64_t deadline;
++    bool pending;
++
++    if (!ags) {
++        return;
++    }
++
++    deadline = g_get_monotonic_time() + RAS_ACK_WAIT_TIMEOUT_US;
++    for (;;) {
++        bql_lock();
++        pending = acpi_ghes_error_pending(ags, ACPI_HEST_SRC_ID_SYNC) ||
++                  acpi_ghes_error_pending(ags, ACPI_HEST_SRC_ID_GPIO);
++        bql_unlock();
++        if (!pending) {
++            return;
++        }
++        if (g_get_monotonic_time() >= deadline) {
++            /*
++             * The guest's error consumption is dead: every further
++             * error would go unrecorded and the guest would silently
++             * run on substituted (zero-filled) data.  Kill the VM.
++             */
++            error_report("hugetlb-ras: guest did not acknowledge the "
++                         "previous error, killing the VM");
++            exit(1);
++        }
++        g_usleep(RAS_ACK_WAIT_INTERVAL_US);
++    }
++}
++
++/*
++ * Poison trap consumption, wired to the I/O regions the hugetlb-ras
++ * recovery overlays on damaged sub page GPAs.  A guest access to such
++ * a region exits to userspace as KVM_EXIT_MMIO, which defers the
++ * faulting instruction: KVM completes it with the emulated data and
++ * advances the PC at the next KVM_RUN boundary
++ * (kvm_handle_mmio_return()).  Injecting the SEA right in the I/O
++ * callback would be clobbered by that completion, so the callback only
++ * records the faulting PC and forces the vCPU back out; the SEA is
++ * injected after the completion by kvm_arm_ras_trap_sea_check(), with
++ * the PC wound back so that the guest's ELR names the consuming
++ * instruction.  Thread-local: set and consumed on the same vCPU thread.
++ */
++static __thread bool ras_trap_sea_pending;
++static __thread uint64_t ras_trap_fault_pc;
++
++/*
++ * Called from the poison trap I/O region (on the consuming vCPU thread,
++ * BQL not held).  The trapped access completes benignly (reads as zero)
++ * before the SEA is injected - the consumer is about to be killed by
++ * the guest's error handling, mirroring the hardware error containment
++ * model where poisoned data is delivered *and* reported.
++ */
++static void kvm_arm_hugetlb_ras_trap_cb(CPUState *cpu)
++{
++    ARMCPU *arm_cpu = ARM_CPU(cpu);
++
++    kvm_cpu_synchronize_state(cpu);
++    ras_trap_fault_pc = arm_cpu->env.pc;
++    ras_trap_sea_pending = true;
++    qatomic_set(&cpu->exit_request, 1);
++}
++
++/*
++ * Called from kvm_arch_post_run() on the vCPU thread: the KVM_RUN after
++ * a trap hit has completed the trapped instruction (and came back
++ * immediately thanks to the exit request), so inject the SEA now.
++ */
++void kvm_arm_ras_trap_sea_check(CPUState *cpu)
++{
++    ARMCPU *arm_cpu;
++    CPUARMState *env;
++
++    if (!ras_trap_sea_pending) {
++        return;
++    }
++    bql_lock();
++    ras_trap_sea_pending = false;
++    kvm_cpu_synchronize_state(cpu);
++    /* The MMIO completion advanced the PC past the consumer; wind back. */
++    arm_cpu = ARM_CPU(cpu);
++    env = &arm_cpu->env;
++    env->pc = ras_trap_fault_pc;
++    kvm_inject_arm_sea(cpu);
++    bql_unlock();
++}
++
++static gpointer hugetlb_ras_register_once(gpointer unused)
++{
++    hugetlb_ras_register_pre_cb(kvm_arm_hugetlb_ras_pre_cb);
++    hugetlb_ras_register_post_cb(kvm_arm_hugetlb_ras_post_cb);
++    hugetlb_ras_register_trap_cb(kvm_arm_hugetlb_ras_trap_cb);
++    return NULL;
++}
++
++static GOnce hugetlb_ras_once = G_ONCE_INIT;
++
+ #define AARCH64_CORE_REG(x)   (KVM_REG_ARM64 | KVM_REG_SIZE_U64 | \
+                  KVM_REG_ARM_CORE | KVM_REG_ARM_CORE_REG(x))
+ 
+@@ -1645,6 +1919,18 @@ void kvm_arch_on_sigbus_vcpu(CPUState *c, int code, void *addr)
+ 
+     assert(code == BUS_MCEERR_AR || code == BUS_MCEERR_AO);
+ 
++    /*
++     * HugeTLB large page recovery takes precedence: the poisoned large
++     * page is migrated to a fresh one, and the guest notification is
++     * completed by the post-migration callback.
++     */
++    if (addr) {
++        g_once(&hugetlb_ras_once, hugetlb_ras_register_once, NULL);
++        if (hugetlb_ras_handle(c, code, addr)) {
++            return;
++        }
++    }
++
+     ags = acpi_ghes_get_state();
+     if (ags && addr) {
+         ram_addr = qemu_ram_addr_from_host(addr);
+diff --git a/target/arm/kvm_arm.h b/target/arm/kvm_arm.h
+index 645d1a8b454..785292219f4 100644
+--- a/target/arm/kvm_arm.h
++++ b/target/arm/kvm_arm.h
+@@ -782,4 +782,14 @@ void kvm_arm_copy_hw_debug_data(struct kvm_guest_debug_arch *ptr);
+  */
+ bool kvm_arm_verify_ext_dabt_pending(CPUState *cs);
+ 
++/*
++ * kvm_arm_ras_trap_sea_check:
++ *
++ * Deliver the SEA for a vCPU that consumed a hugetlb-ras poison trap
++ * (an I/O region overlaid on a damaged sub page's GPA), once KVM has
++ * completed the trapped instruction.  Called from kvm_arch_post_run();
++ * cheap no-op unless a trap hit is pending on this vCPU thread.
++ */
++void kvm_arm_ras_trap_sea_check(CPUState *c);
++
+ #endif
+-- 
+2.50.1 (Apple Git-155)
+

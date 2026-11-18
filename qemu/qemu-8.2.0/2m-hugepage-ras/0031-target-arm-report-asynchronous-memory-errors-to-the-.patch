@@ -1,0 +1,317 @@
+From a756814edf2b4063f2c33634611844b47bc4ac70 Mon Sep 17 00:00:00 2001
+From: renyanyi <renyanyi@huawei.com>
+Date: Thu, 5 Nov 2026 13:41:08 +0800
+Subject: [PATCH 31/41] target/arm: report asynchronous memory errors to the
+ guest via GPIO
+
+The host kernel reports action optional (AO) memory errors with
+SIGBUS/BUS_MCEERR_AO when it discovers a poisoned page which no vCPU is
+currently consuming, e.g. during a background scrub. QEMU silently
+ignored those signals: there is no vCPU context to synchronize and no
+guest instruction to step over, because the host kernel has already
+isolated the page (unmapped it from stage 2) before sending the signal,
+so injecting a synchronous external abort is neither possible nor
+necessary.
+
+Instead, record the error in a new asynchronous, GPIO notified HEST
+error source (ACPI_HEST_SRC_ID_GPIO) and let the guest APEI machinery
+consume it: recording the CPER rings the Generic Event Device error
+event, whose _EVT method issues Notify(PNP0C33, 0x80) on the APEI error
+device, waking the guest to parse the CPER and take appropriate action
+(e.g. offline the poisoned page). The new source has its own Error
+Status Block and Read Ack register so that asynchronous hardware errors
+never contend with QMP injected errors (ACPI_HEST_SRC_ID_QMP). Only the
+multi-source HEST layout (use_hest_addr) provides the source; on the
+legacy single source layout keep the old silent behavior.
+
+A poisoned page can fault repeatedly, so track the in-flight
+notification per page in the hwpoison list via the new
+kvm_hwpoison_page_notify_ao() and kvm_hwpoison_page_unnotify_ao() to
+deduplicate the notifications. If the CPER record fails because the
+guest did not acknowledge the previous error, release the notification
+so that a later fault on the same page retries it, and warn at most
+once per second to avoid flooding the log.
+
+Signed-off-by: Ren Yanyi <renyanyi@huawei.com>
+
+Co-Authored-By: GLM-5.3 Flash
+---
+ accel/kvm/kvm-all.c           | 44 ++++++++++++++++++++++++++++
+ docs/specs/acpi_hest_ghes.rst | 12 ++++++++
+ hw/arm/virt-acpi-build.c      |  1 +
+ hw/arm/virt.c                 | 10 +++++--
+ include/hw/acpi/ghes.h        |  9 ++++++
+ include/sysemu/kvm_int.h      | 36 +++++++++++++++++++++++
+ target/arm/kvm64.c            | 54 +++++++++++++++++++++++++++++++----
+ 7 files changed, 158 insertions(+), 8 deletions(-)
+
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+index 9615ded88d6..7db60f5024c 100644
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -1222,10 +1222,18 @@ int kvm_vm_check_extension(KVMState *s, unsigned int extension)
+  * We track the poisoned pages to be able to:
+  * - replace them on VM reset
+  * - block a migration for a VM with a poisoned page
++ * - deduplicate the asynchronous error notifications sent to the guest
+  */
+ typedef struct HWPoisonPage {
+     ram_addr_t ram_addr;
+     QLIST_ENTRY(HWPoisonPage) list;
++    /*
++     * True while an asynchronous (GPIO notified, ACPI_HEST_SRC_ID_GPIO)
++     * error notification for this page is in flight. Guarded by the BQL:
++     * both SIGBUS delivery paths (the vCPU thread after KVM_RUN, and the
++     * main thread via signalfd) run with the BQL held.
++     */
++    bool ao_notified;
+ } HWPoisonPage;
+ 
+ static QLIST_HEAD(, HWPoisonPage) hwpoison_page_list =
+@@ -1253,7 +1261,43 @@ void kvm_hwpoison_page_add(ram_addr_t ram_addr)
+     }
+     page = g_new(HWPoisonPage, 1);
+     page->ram_addr = ram_addr;
++    page->ao_notified = false;
++    QLIST_INSERT_HEAD(&hwpoison_page_list, page, list);
++}
++
++bool kvm_hwpoison_page_notify_ao(ram_addr_t ram_addr)
++{
++    HWPoisonPage *page;
++
++    QLIST_FOREACH(page, &hwpoison_page_list, list) {
++        if (page->ram_addr == ram_addr) {
++            if (page->ao_notified) {
++                /* an asynchronous notification is already in flight */
++                return false;
++            }
++            page->ao_notified = true;
++            return true;
++        }
++    }
++
++    /* the page is not tracked yet: add it and claim the notification */
++    page = g_new(HWPoisonPage, 1);
++    page->ram_addr = ram_addr;
++    page->ao_notified = true;
+     QLIST_INSERT_HEAD(&hwpoison_page_list, page, list);
++    return true;
++}
++
++void kvm_hwpoison_page_unnotify_ao(ram_addr_t ram_addr)
++{
++    HWPoisonPage *page;
++
++    QLIST_FOREACH(page, &hwpoison_page_list, list) {
++        if (page->ram_addr == ram_addr) {
++            page->ao_notified = false;
++            return;
++        }
++    }
+ }
+ 
+ bool kvm_hwpoisoned_mem(void)
+diff --git a/docs/specs/acpi_hest_ghes.rst b/docs/specs/acpi_hest_ghes.rst
+index aaf7b1ad11a..3c18411d3d9 100644
+--- a/docs/specs/acpi_hest_ghes.rst
++++ b/docs/specs/acpi_hest_ghes.rst
+@@ -110,6 +110,18 @@ Design Details
+     interrupt (in case of arm/virt machine it's Synchronous External Abort) as a
+     notification which is necessary for notifying the guest.
+ 
++    The HEST table of recent machine types contains, besides the synchronous
++    source (ARMv8 SEA notification), GPIO notified error sources used for
++    asynchronous errors: errors injected via QMP (ACPI_HEST_SRC_ID_QMP) and
++    asynchronous hardware errors (ACPI_HEST_SRC_ID_GPIO), e.g. SIGBUS/
++    BUS_MCEERR_AO raised by the host kernel while no vCPU consumes the page.
++    For those, QEMU has no vCPU context to synchronize, so it does not inject
++    any exception: it records the CPER into the GPIO notified error source's
++    Error Status Block and rings the Generic Event Device error event. The
++    guest's GED _EVT method issues Notify(PNP0C33, 0x80) on the APEI error
++    device, waking the guest APEI machinery, which parses the CPER and takes
++    appropriate action (e.g. offline the poisoned page).
++
+ (10) This notification (in virtual hardware) will be handled by the guest
+      kernel, on receiving notification, guest APEI driver could read the CPER error
+      and take appropriate action.
+diff --git a/hw/arm/virt-acpi-build.c b/hw/arm/virt-acpi-build.c
+index c5f40698a8c..7cc76d9db10 100644
+--- a/hw/arm/virt-acpi-build.c
++++ b/hw/arm/virt-acpi-build.c
+@@ -1923,6 +1923,7 @@ static void acpi_align_size(GArray *blob, unsigned align)
+ static const AcpiNotificationSourceId hest_ghes_notify[] = {
+     { ACPI_HEST_SRC_ID_SYNC, ACPI_GHES_NOTIFY_SEA },
+     { ACPI_HEST_SRC_ID_QMP, ACPI_GHES_NOTIFY_GPIO },
++    { ACPI_HEST_SRC_ID_GPIO, ACPI_GHES_NOTIFY_GPIO },
+ };
+ 
+ static const AcpiNotificationSourceId hest_ghes_notify_10_0[] = {
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index bbd0a228564..4e54bfbb9cb 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1288,8 +1288,14 @@ static void virt_generic_error_req(Notifier *n, void *opaque)
+ {
+     uint16_t *source_id = opaque;
+ 
+-    /* Currently, only QMP source ID is async */
+-    if (*source_id != ACPI_HEST_SRC_ID_QMP) {
++    /*
++     * The asynchronous GPIO notified sources: QMP injected errors and
++     * asynchronous (action optional) hardware errors. The synchronous
++     * source (ACPI_HEST_SRC_ID_SYNC) is not notified here: its errors
++     * are reported to the guest via a synchronous external abort.
++     */
++    if (*source_id != ACPI_HEST_SRC_ID_QMP &&
++        *source_id != ACPI_HEST_SRC_ID_GPIO) {
+         return;
+     }
+ 
+diff --git a/include/hw/acpi/ghes.h b/include/hw/acpi/ghes.h
+index df2ecbf6e4a..5776e3cc074 100644
+--- a/include/hw/acpi/ghes.h
++++ b/include/hw/acpi/ghes.h
+@@ -66,6 +66,15 @@ enum AcpiGhesNotifyType {
+ enum AcpiGhesSourceID {
+     ACPI_HEST_SRC_ID_SYNC,
+     ACPI_HEST_SRC_ID_QMP,       /* Use it only for QMP injected errors */
++    /*
++     * Asynchronous (action optional) hardware errors, e.g. SIGBUS/
++     * BUS_MCEERR_AO errors discovered by the host kernel while no vCPU
++     * consumes the page. Like ACPI_HEST_SRC_ID_QMP it is notified via
++     * GPIO signalling + the GED error event, but it has its own Error
++     * Status Block and Read Ack register so that asynchronous hardware
++     * errors never contend with QMP injected errors.
++     */
++    ACPI_HEST_SRC_ID_GPIO,
+ };
+ 
+ typedef struct AcpiNotificationSourceId {
+diff --git a/include/sysemu/kvm_int.h b/include/sysemu/kvm_int.h
+index ef07e0f228f..10963efaaf9 100644
+--- a/include/sysemu/kvm_int.h
++++ b/include/sysemu/kvm_int.h
+@@ -143,4 +143,40 @@ void kvm_set_max_memslot_size(hwaddr max_slot_size);
+  * Return: None.
+  */
+ void kvm_hwpoison_page_add(ram_addr_t ram_addr);
++
++/**
++ * kvm_hwpoison_page_notify_ao:
++ *
++ * Parameters:
++ *  @ram_addr: the address in the RAM for the poisoned page
++ *
++ * Claim the asynchronous (GPIO notified) error notification of a poisoned
++ * page, adding the page to the hwpoison list if it is not tracked yet.
++ *
++ * The caller owns the notification only if true is returned: it must then
++ * record the CPER in the asynchronous error source and raise the guest
++ * error event. If false is returned an asynchronous notification was
++ * already sent for this page and the caller must not notify again.
++ *
++ * Requires the BQL, like both SIGBUS delivery paths.
++ *
++ * Return: true if the caller owns the notification, false otherwise.
++ */
++bool kvm_hwpoison_page_notify_ao(ram_addr_t ram_addr);
++
++/**
++ * kvm_hwpoison_page_unnotify_ao:
++ *
++ * Parameters:
++ *  @ram_addr: the address in the RAM for the poisoned page
++ *
++ * Release the asynchronous error notification of a poisoned page, e.g.
++ * after the CPER record failed, so that a subsequent fault on the same
++ * page can retry the notification.
++ *
++ * Requires the BQL, like both SIGBUS delivery paths.
++ *
++ * Return: None.
++ */
++void kvm_hwpoison_page_unnotify_ao(ram_addr_t ram_addr);
+ #endif
+diff --git a/target/arm/kvm64.c b/target/arm/kvm64.c
+index 2c721394211..9f6e5374eda 100644
+--- a/target/arm/kvm64.c
++++ b/target/arm/kvm64.c
+@@ -1623,6 +1623,27 @@ int kvm_arch_get_registers(CPUState *cs, Error **errp)
+     return ret;
+ }
+ 
++/*
++ * Report a failed asynchronous error notification at most once per second:
++ * the page stays isolated by the host kernel and a later fault on the same
++ * page retries the notification, so a guest which never consumes the error
++ * (missing CONFIG_ACPI_HED, or wedged) must not flood the log.
++ */
++static void kvm_arm_ao_notify_failed(void)
++{
++    static int64_t last_report_ns;
++
++    if (!last_report_ns ||
++        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - last_report_ns >
++        NANOSECONDS_PER_SECOND) {
++        error_report("failed to notify the guest about an asynchronous "
++                     "memory error: the page stays isolated on the host "
++                     "and the error will be re-reported when the guest "
++                     "accesses it");
++        last_report_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    }
++}
++
+ void kvm_arch_on_sigbus_vcpu(CPUState *c, int code, void *addr)
+ {
+     ram_addr_t ram_addr;
+@@ -1641,12 +1662,6 @@ void kvm_arch_on_sigbus_vcpu(CPUState *c, int code, void *addr)
+              * If this is a BUS_MCEERR_AR, we know we have been called
+              * synchronously from the vCPU thread, so we can easily
+              * synchronize the state and inject an error.
+-             *
+-             * TODO: we currently don't tell the guest at all about
+-             * BUS_MCEERR_AO. In that case we might either be being
+-             * called synchronously from the vCPU thread, or a bit
+-             * later from the main thread, so doing the injection of
+-             * the error would be more complicated.
+              */
+             if (code == BUS_MCEERR_AR) {
+                 kvm_cpu_synchronize_state(c);
+@@ -1658,6 +1673,33 @@ void kvm_arch_on_sigbus_vcpu(CPUState *c, int code, void *addr)
+                     abort();
+                 }
+             }
++            /*
++             * For a BUS_MCEERR_AO the signal may have been delivered to
++             * the main thread (via signalfd) or to any vCPU thread, so
++             * there is no reliable vCPU context to synchronize, and there
++             * is no guest instruction to step over either: the host
++             * kernel has already isolated the page (unmapped from stage
++             * 2) before sending the signal. Instead of injecting an
++             * exception, record the error in the asynchronous, GPIO
++             * notified error source: recording it rings the GED error
++             * event, which makes the guest APEI machinery parse the CPER
++             * and offline the poisoned page without any vCPU context.
++             *
++             * Only the multi-source HEST layout (use_hest_addr) has such
++             * an error source; on the legacy single source layout keep
++             * the old silent behavior. Skip pages which were already
++             * asynchronously notified. If the record fails because the
++             * guest did not acknowledge the previous error, release the
++             * notification and warn: the page stays isolated by the host
++             * kernel, so a later guest access to it raises a synchronous
++             * BUS_MCEERR_AR which is handled by the path above.
++             */
++            if (code == BUS_MCEERR_AO && ags->use_hest_addr &&
++                kvm_hwpoison_page_notify_ao(ram_addr) &&
++                acpi_ghes_memory_errors(ags, ACPI_HEST_SRC_ID_GPIO, paddr)) {
++                kvm_hwpoison_page_unnotify_ao(ram_addr);
++                kvm_arm_ao_notify_failed();
++            }
+             return;
+         }
+         if (code == BUS_MCEERR_AO) {
+-- 
+2.50.1 (Apple Git-155)
+

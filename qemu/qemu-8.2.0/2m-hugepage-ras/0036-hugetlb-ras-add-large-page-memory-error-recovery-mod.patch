@@ -1,0 +1,809 @@
+From 45a75b030ba0fd9447bfdf27fe099c1b357d543a Mon Sep 17 00:00:00 2001
+From: lucky1e <lutong14@huawei.com>
+Date: Sat, 7 Nov 2026 10:28:15 +0800
+Subject: [PATCH 36/41] hugetlb-ras: add large page memory error recovery
+ module
+
+When a hardware memory error (SIGBUS BUS_MCEERR_AR/AO) hits a
+hugetlbfs backed large page, migrate its still-valid content to a
+fresh huge page and swap the mapping in place (same virtual address),
+so the guest only loses the poisoned sub page instead of the whole
+large page.
+
+Valid data is recovered with pread() on the backend file, relying on
+the kernel's hugetlbfs HWPOISON read support (commit 38c1ddbde6c6,
+"hugetlbfs: improve read HWPOISON hugepage", v6.6+).  The backend must
+be shared (memory-backend-file with share=on).
+
+After the swap, the damaged sub page is zero-filled; to keep later
+consumers from silently reading it, a small I/O region is overlaid on
+its GPA so every later guest access exits to userspace on the
+accessing vCPU thread, which then receives the SEA - reproducing the
+bare-metal "re-trap on every consume" semantics without any host
+privilege.
+
+The listener thread serializes recoveries (one page at a time) and
+swallows late duplicate signals of an already-recovered event.  Only
+single-sub-page faults are recovered: several damaged sub pages, a
+second page faulting mid-recovery, or a repeated error on an already
+recovered page are unrecoverable and kill the VM.
+
+This is the hugetlb-ras module itself, taken from the
+arm-ras-2m-mmio-trap branch as-is (only the self-include path is
+adjusted to this tree's include/sysemu/ layout); the KVM integration
+follows in later commits.
+---
+ include/sysemu/hugetlb-ras.h |  68 ++++
+ system/hugetlb-ras.c         | 674 +++++++++++++++++++++++++++++++++++
+ system/meson.build           |   2 +-
+ 3 files changed, 743 insertions(+), 1 deletion(-)
+ create mode 100644 include/sysemu/hugetlb-ras.h
+ create mode 100644 system/hugetlb-ras.c
+
+diff --git a/include/sysemu/hugetlb-ras.h b/include/sysemu/hugetlb-ras.h
+new file mode 100644
+index 00000000000..2075c11981b
+--- /dev/null
++++ b/include/sysemu/hugetlb-ras.h
+@@ -0,0 +1,68 @@
++/*
++ * HugeTLB large page memory error recovery
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or
++ * later.  See the COPYING file in the top-level directory.
++ */
++
++#ifndef QEMU_HUGETLB_RAS_H
++#define QEMU_HUGETLB_RAS_H
++
++#include "qemu/typedefs.h"
++#include "exec/hwaddr.h"
++
++/*
++ * Check whether the address reported by a SIGBUS (BUS_MCEERR_AR/AO)
++ * belongs to a shared hugetlbfs backed large page, and if so take over
++ * the handling: the still-valid content of the page is migrated to a
++ * fresh huge page by the hugetlb-ras listener thread, and the
++ * registered post callback completes the guest-side notification.
++ *
++ * Returns true when the error has been taken over (the caller must not
++ * run the legacy small-page handling for it).  Can be called from any
++ * thread.
++ */
++bool hugetlb_ras_handle(CPUState *cpu, int sigbus_code, void *addr);
++
++/*
++ * Register the callback invoked when a vCPU consumes a poison trap
++ * installed by the recovery (an I/O region overlaid on the damaged
++ * sub page's GPA).  Called on the consuming vCPU's thread without the
++ * BQL held; the callback is expected to arrange for the SEA injection
++ * once KVM has completed the trapped instruction (injecting it right
++ * there would be clobbered by KVM's MMIO completion).
++ */
++typedef void (*HugetlbRasTrapCb)(CPUState *cpu);
++void hugetlb_ras_register_trap_cb(HugetlbRasTrapCb cb);
++
++/*
++ * Register the callback invoked after each migration attempt.
++ * Called from the listener thread with the BQL held.  @migrated reports
++ * whether the large page was successfully replaced; for
++ * BUS_MCEERR_AR, @cpu is the vCPU that consumed the poisoned page.
++ * @poisoned_addr is the host address of the damaged sub page
++ * discovered during the migration (the slot that could not be
++ * recovered), or NULL when none was identified (callers then fall back
++ * to @fault_addr).  @poisoned_gpa is its guest physical address
++ * (likewise derived from @fault_addr when none was identified): it is
++ * supplied by the caller because the poison trap I/O region carves the
++ * damaged slot out of the KVM memslots, so it can no longer be
++ * resolved through a KVM slot lookup.
++ */
++typedef void (*HugetlbRasPostCb)(CPUState *cpu, int sigbus_code,
++                                 void *fault_addr, void *poisoned_addr,
++                                 hwaddr poisoned_gpa, bool migrated);
++void hugetlb_ras_register_post_cb(HugetlbRasPostCb cb);
++
++/*
++ * Register the callback invoked by the listener thread before each
++ * migration attempt, while the VM is still running and the BQL is not
++ * held.  It gives the architecture code a chance to wait for the guest
++ * to become ready for a new error notification before the VM is stopped
++ * (e.g. for the GHES Read Ack handshake, which only the running guest
++ * can complete).
++ */
++typedef void (*HugetlbRasPreCb)(CPUState *cpu, int sigbus_code);
++void hugetlb_ras_register_pre_cb(HugetlbRasPreCb cb);
++
++#endif
+diff --git a/system/hugetlb-ras.c b/system/hugetlb-ras.c
+new file mode 100644
+index 00000000000..95171f2f4d6
+--- /dev/null
++++ b/system/hugetlb-ras.c
+@@ -0,0 +1,674 @@
++/*
++ * HugeTLB large page memory error recovery
++ *
++ * When a hardware memory error (SIGBUS BUS_MCEERR_AR/AO) hits a
++ * hugetlbfs backed large page, migrate its still-valid content to a
++ * fresh page and swap the mapping in place (same virtual address),
++ * so the guest only loses the poisoned sub page instead of the whole
++ * large page.
++ *
++ * Valid data is recovered with pread() on the backend file, relying on
++ * the kernel's hugetlbfs HWPOISON read support (commit 38c1ddbde6c6,
++ * "hugetlbfs: improve read HWPOISON hugepage", v6.6+).  The backend
++ * must be shared (memory-backend-file with share=on).
++ *
++ * A migrated page can have many consumers (vCPUs / guest processes)
++ * and the guest cannot be relied upon to keep the survivors away from
++ * the damaged sub page: its clean pagecache path unmaps without a
++ * poison marker and loses the race against immediate re-faults, so
++ * surviving mappings would silently read the zero-filled slot.  On
++ * bare metal and with the legacy small-page path the still-poisoned
++ * physical page re-traps every later access, which is what catches
++ * those extra consumers.  Reproduce that semantics without any host
++ * privilege (poisoning the spare page with madvise(MADV_HWPOISON)
++ * would need CAP_SYS_ADMIN): after the swap, a small I/O region is
++ * overlaid on the damaged slot's GPA, so the KVM memslot listener
++ * carves the slot out of the guest RAM mapping and every later guest
++ * access to it exits to userspace on the accessing vCPU thread, which
++ * then receives the SEA (see ras_trap_read()/ras_trap_write()).
++ *
++ * Only one page is recovered at a time: a fault on a different page
++ * while a recovery is in flight, or a failed migration, is considered
++ * unrecoverable and kills the VM.
++ *
++ * Base version scope: each large page is recovered at most once, and
++ * each recovery may carry at most one damaged sub page.  A second error
++ * on an already-recovered page, or a migration discovering several
++ * damaged sub pages, is unrecoverable and kills the VM.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or
++ * later.  See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <linux/falloc.h>
++
++#include "qapi/error.h"
++#include "qemu/bitmap.h"
++#include "qemu/memfd.h"
++#include "qemu/thread.h"
++#include "qemu/queue.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "exec/cpu-common.h"
++#include "exec/memory.h"
++#include "exec/address-spaces.h"
++#include "exec/ramblock.h"
++#include "hw/core/cpu.h"
++#include "sysemu/runstate.h"
++#include "sysemu/hugetlb-ras.h"
++
++typedef struct HugetlbRasReq {
++    void *page_hva;      /* base host virtual address of the large page */
++    void *fault_addr;    /* original si_addr reported by the kernel */
++    size_t page_size;
++    CPUState *cpu;       /* consuming vCPU (meaningful for AR only) */
++    int code;            /* BUS_MCEERR_AR / BUS_MCEERR_AO */
++    void *damaged_slot;  /* damaged sub page, set by the migration */
++    QLIST_ENTRY(HugetlbRasReq) entry;
++} HugetlbRasReq;
++
++static QemuMutex ras_lock;
++static QemuCond ras_cond;
++static GOnce ras_once = G_ONCE_INIT;
++static QLIST_HEAD(, HugetlbRasReq) ras_queue;
++static GList *ras_in_flight;   /* page_hva with a migration in progress */
++
++/*
++ * Large pages recovered once, with the sub page identifying the event:
++ * the damaged sub page that was reported to the guest, or the faulting
++ * slot when the migration could not identify one.  A second error on
++ * such a page is unrecoverable and kills the
++ * VM.  Signals of the *same* event can still arrive after the
++ * recovery: the process-leader copy of an injection-type error is
++ * dispatched via signalfd, and a consuming vCPU's AR is processed
++ * only once the parked vCPU runs again - both well after the recovery
++ * they triggered.  A hit naming the same damaged sub page is such a
++ * late duplicate and is swallowed; an AR consumer re-executes into
++ * the poison trap region, which delivers its SEA.
++ */
++typedef struct RasDoneEntry {
++    void *page_hva;
++    void *slot;
++} RasDoneEntry;
++static GList *ras_done;        /* RasDoneEntry list */
++
++/*
++ * Poison traps.  After the swap the damaged slot of the spare page is
++ * left zero-filled; the guest is told about it via CPER, but it cannot
++ * be relied upon to keep later consumers away (see the file header).
++ * Bare metal re-traps every later access on the still-poisoned
++ * physical page; reproduce that semantics by overlaying a small I/O
++ * region on the slot's GPA: every later guest access exits to
++ * userspace (KVM_EXIT_MMIO) on the accessing vCPU thread and lands in
++ * ras_trap_read()/ras_trap_write(), which hands over to the registered
++ * architecture callback to deliver the SEA.  The regions are never
++ * removed: the event stays reported for the VM's lifetime.
++ */
++typedef struct RasTrapRegion {
++    MemoryRegion mr;
++    void *slot;        /* host virtual address of the trapped sub page */
++    void *page_hva;    /* base of the recovered large page */
++} RasTrapRegion;
++
++static HugetlbRasTrapCb ras_trap_cb;
++
++void hugetlb_ras_register_trap_cb(HugetlbRasTrapCb cb)
++{
++    ras_trap_cb = cb;
++}
++
++static MemTxResult ras_trap_access(RasTrapRegion *tr)
++{
++    if (current_cpu && ras_trap_cb) {
++        info_report("hugetlb-ras: vCPU consumed poisoned slot %p of "
++                    "recovered page %p, delivering SEA",
++                    tr->slot, tr->page_hva);
++        ras_trap_cb(current_cpu);
++    } else {
++        /*
++         * No vCPU context: device-model DMA (or any other QEMU-internal
++         * consumer) is moving data to/from the damaged slot.  The data
++         * is untrustworthy and there is no consumer to notify
++         * synchronously - take the kill-VM red line, matching the
++         * legacy host-thread poison consumption path.
++         */
++        error_report("hugetlb-ras: host agent consumed poisoned slot %p "
++                     "of recovered page %p, killing the VM",
++                     tr->slot, tr->page_hva);
++        exit(1);
++    }
++    return MEMTX_OK;
++}
++
++static MemTxResult ras_trap_read(void *opaque, hwaddr addr, uint64_t *data,
++                                 unsigned size, MemTxAttrs attrs)
++{
++    *data = 0;
++    return ras_trap_access(opaque);
++}
++
++static MemTxResult ras_trap_write(void *opaque, hwaddr addr, uint64_t data,
++                                  unsigned size, MemTxAttrs attrs)
++{
++    return ras_trap_access(opaque);
++}
++
++static const MemoryRegionOps ras_trap_ops = {
++    .read_with_attrs = ras_trap_read,
++    .write_with_attrs = ras_trap_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++    },
++};
++
++static QemuThread ras_thread;
++static HugetlbRasPostCb ras_post_cb;
++static HugetlbRasPreCb ras_pre_cb;
++
++void hugetlb_ras_register_post_cb(HugetlbRasPostCb cb)
++{
++    ras_post_cb = cb;
++}
++
++void hugetlb_ras_register_pre_cb(HugetlbRasPreCb cb)
++{
++    ras_pre_cb = cb;
++}
++
++#if defined(__NR_get_mempolicy) && defined(__NR_set_mempolicy)
++
++#ifndef MPOL_F_ADDR
++#define MPOL_F_ADDR (1 << 1)
++#endif
++#ifndef MPOL_BIND
++#define MPOL_BIND 2
++#endif
++
++#define RAS_NUMA_MASK_BITS 256
++
++static int ras_saved_policy = -1;
++static unsigned long ras_saved_mask[RAS_NUMA_MASK_BITS / (8 * sizeof(long))];
++
++/*
++ * Inherit the NUMA binding of the old page for the spare page: the
++ * listener thread temporarily switches its mempolicy so that the
++ * fallocate() allocation lands on the same node(s) (hugetlbfs
++ * fallocate allocates through the caller's default policy).
++ */
++static void hugetlb_ras_numa_prepare(void *old_addr)
++{
++    int mode = -1;
++    unsigned long mask[RAS_NUMA_MASK_BITS / (8 * sizeof(long))] = { 0 };
++
++    ras_saved_policy = -1;
++    if (syscall(__NR_get_mempolicy, &ras_saved_policy, ras_saved_mask,
++                RAS_NUMA_MASK_BITS, NULL, 0) < 0) {
++        return;
++    }
++    if (syscall(__NR_get_mempolicy, &mode, mask, RAS_NUMA_MASK_BITS,
++                old_addr, MPOL_F_ADDR) < 0 || mode != MPOL_BIND) {
++        ras_saved_policy = -1;
++        return;
++    }
++    if (syscall(__NR_set_mempolicy, MPOL_BIND, mask,
++                RAS_NUMA_MASK_BITS) < 0) {
++        ras_saved_policy = -1;
++    }
++}
++
++static void hugetlb_ras_numa_restore(void)
++{
++    if (ras_saved_policy >= 0) {
++        syscall(__NR_set_mempolicy, ras_saved_policy, ras_saved_mask,
++                RAS_NUMA_MASK_BITS);
++        ras_saved_policy = -1;
++    }
++}
++
++#else
++
++static void hugetlb_ras_numa_prepare(void *old_addr) { }
++static void hugetlb_ras_numa_restore(void) { }
++
++#endif
++
++/*
++ * Guest physical address of @offset within the RAMBlock: sum the
++ * region's addresses up the container chain to the address space root.
++ * The blocks handled here are plain RAM regions directly mapped into
++ * the system address space (no aliases), so the chain sum is the GPA.
++ */
++static hwaddr ras_slot_gpa(RAMBlock *rb, ram_addr_t offset)
++{
++    MemoryRegion *mr = rb->mr;
++    hwaddr gpa = offset;
++
++    while (mr->container) {
++        gpa += mr->addr;
++        mr = mr->container;
++    }
++    return gpa;
++}
++
++/*
++ * Overlay a poison trap I/O region on each damaged slot of the freshly
++ * mapped page, and return the first damaged slot in @poisoned_addr (to
++ * be reported to the guest).  @damaged marks the slots whose content
++ * could not be recovered during the migration (the base version fails
++ * the migration when several slots are damaged, so at most one bit is
++ * set).
++ *
++ * Runs with the BQL held and all vCPUs stopped: the KVM memslot
++ * listener picks up the flatview change and carves each slot out of
++ * the guest RAM mapping, so every later guest access to it exits to
++ * userspace (KVM_EXIT_MMIO) on the accessing vCPU thread - the same
++ * "re-trap on every consume" semantics the still-poisoned physical
++ * page provides on bare metal and on the legacy small-page path.
++ * Without this, surviving consumers of the damaged sub page would
++ * silently read the zero-filled slot.
++ */
++static void hugetlb_ras_install_traps(RAMBlock *rb, ram_addr_t page_off,
++                                      void *page_hva, size_t host_ps,
++                                      unsigned long *damaged, size_t nslot,
++                                      void **poisoned_addr)
++{
++    size_t i;
++
++    i = find_first_bit(damaged, nslot);
++    *poisoned_addr = NULL;
++    if (i < nslot) {
++        *poisoned_addr = (char *)page_hva + i * host_ps;
++    }
++    for (; i < nslot; i = find_next_bit(damaged, nslot, i + 1)) {
++        RasTrapRegion *tr = g_new(RasTrapRegion, 1);
++
++        tr->slot = (char *)page_hva + i * host_ps;
++        tr->page_hva = page_hva;
++        memory_region_init_io(&tr->mr, NULL, &ras_trap_ops, tr,
++                              "hugetlb-ras-trap", host_ps);
++        memory_region_add_subregion_overlap(get_system_memory(),
++                                            ras_slot_gpa(rb, page_off +
++                                                         i * host_ps),
++                                            &tr->mr, 1);
++    }
++}
++
++/*
++ * Replace the large page at @page_hva with a fresh page, copying over
++ * the still-valid content from the RAMBlock backend file.  Called with
++ * the BQL held and all vCPUs stopped.  On success, the damaged slot of
++ * the new page is overlaid with a poison trap I/O region and
++ * @poisoned_addr returns its host address, or NULL if all slots read
++ * back fine.  @poisoned_gpa returns the guest physical address to
++ * report to the guest: the damaged slot's, or @fault_addr's slot when
++ * no damaged slot was identified.
++ *
++ * Base version scope: at most one damaged sub page per large page;
++ * discovering several unreadable slots is unrecoverable and fails the
++ * migration (which kills the VM).
++ */
++static bool hugetlb_ras_migrate(void *page_hva, size_t page_size,
++                                void *fault_addr, void **poisoned_addr,
++                                hwaddr *poisoned_gpa)
++{
++    Error *err = NULL;
++    RAMBlock *rb;
++    ram_addr_t offset;
++    uint64_t foffset;
++    size_t host_ps = qemu_real_host_page_size();
++    size_t nslot, recovered, i;
++    ssize_t n;
++    void *spare, *ret, *report;
++    unsigned long *damaged;
++    int sfd = -1;
++    int fd;
++    bool ok = false;
++
++    *poisoned_addr = NULL;
++
++    rb = qemu_ram_block_from_host(page_hva, false, &offset);
++    if (!rb) {
++        return false;
++    }
++    fd = qemu_ram_get_fd(rb);
++    if (fd < 0) {
++        return false;
++    }
++    foffset = rb->fd_offset + offset;
++
++    /*
++     * The spare page is hugetlb backed, like the page it replaces:
++     * the damaged slot's trap lives at the GPA level (an I/O region
++     * overlay), so no sub-page host operation is needed on the spare.
++     * fallocate() takes the page from the global hugetlb pool right
++     * away; the pool is expected to keep a small machine-wide reserve
++     * (nr_hugepages headroom or nr_overcommit_hugepages) for exactly
++     * this - if it is empty, fail the migration (which kills the VM).
++     */
++    sfd = qemu_memfd_create("hugetlb-ras-spare", page_size, true,
++                            page_size, 0, &err);
++    if (sfd < 0) {
++        error_reportf_err(err, "hugetlb-ras: spare page alloc failed: ");
++        return false;
++    }
++
++    hugetlb_ras_numa_prepare(page_hva);
++    if (fallocate(sfd, 0, 0, page_size) < 0) {
++        error_report("hugetlb-ras: no free huge page for the spare: %s",
++                     strerror(errno));
++        hugetlb_ras_numa_restore();
++        goto out;
++    }
++    spare = mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
++                 sfd, 0);
++    hugetlb_ras_numa_restore();
++    if (spare == MAP_FAILED) {
++        error_report("hugetlb-ras: spare page mmap failed: %s",
++                     strerror(errno));
++        goto out;
++    }
++
++    /*
++     * Recover the still-valid content slot by slot; a slot that cannot
++     * be read (poisoned, EIO) is left zero-filled in the spare page and
++     * marked damaged, to be turned into a poison trap after the swap.
++     */
++    nslot = page_size / host_ps;
++    damaged = bitmap_new(nslot);
++    recovered = 0;
++    for (i = 0; i < nslot; i++) {
++        size_t done = 0;
++
++        while (done < host_ps) {
++            n = pread(fd, (char *)spare + i * host_ps + done,
++                      host_ps - done, foffset + i * host_ps + done);
++            if (n <= 0) {
++                break;
++            }
++            done += n;
++        }
++        if (done == host_ps) {
++            recovered++;
++        } else {
++            set_bit(i, damaged);
++        }
++    }
++    if (nslot - recovered > 1) {
++        /*
++         * Several sub pages of the same large page are unreadable.
++         * The base version only recovers single-sub-page faults;
++         * running on would leave silently-consumed zero-filled slots
++         * behind, so fail the migration (which kills the VM).
++         */
++        error_report("hugetlb-ras: page %p has %zu damaged sub pages, "
++                     "only single-sub-page faults are recoverable",
++                     page_hva, nslot - recovered);
++        munmap(spare, page_size);
++        g_free(damaged);
++        goto out;
++    }
++
++    /*
++     * Swap the mapping in place; mmap with MAP_FIXED atomically replaces
++     * the old (poisoned, unmapped-by-kernel) VMA.  The KVM memslot is
++     * keyed by virtual address and needs no update; the old mapping's
++     * removal invalidates the stage-2 translations via mmu_notifier.
++     */
++    ret = mmap(page_hva, page_size, PROT_READ | PROT_WRITE,
++               MAP_SHARED | MAP_FIXED, sfd, 0);
++    if (ret != page_hva) {
++        error_report("hugetlb-ras: failed to remap page %p: %s",
++                     page_hva, strerror(errno));
++        munmap(spare, page_size);
++        g_free(damaged);
++        goto out;
++    }
++    munmap(spare, page_size);
++
++    hugetlb_ras_install_traps(rb, offset, page_hva, host_ps, damaged,
++                              nslot, poisoned_addr);
++    g_free(damaged);
++
++    /*
++     * GPA of the slot to report to the guest: the trap overlay has
++     * carved the damaged slot out of the KVM memslots, so a KVM slot
++     * lookup can no longer resolve it - derive it from the region
++     * container chain instead.  Without an observed damaged slot,
++     * report the faulting one (mirroring the post callback's HVA
++     * fallback).
++     */
++    if (*poisoned_addr) {
++        report = *poisoned_addr;
++    } else {
++        report = (void *)((uintptr_t)fault_addr & ~(uintptr_t)(host_ps - 1));
++    }
++    *poisoned_gpa = ras_slot_gpa(rb, offset +
++                                 ((char *)report - (char *)page_hva));
++
++    /*
++     * Discard the poisoned page from the backend file.
++     */
++    if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
++                  foffset, page_size) < 0) {
++        warn_report("hugetlb-ras: punch hole failed for page %p: %s",
++                    page_hva, strerror(errno));
++    }
++    ok = true;
++
++out:
++    /* The VMA holds the memfd reference after the swap. */
++    close(sfd);
++    return ok;
++}
++
++static void hugetlb_ras_process(HugetlbRasReq *req)
++{
++    void *poisoned_addr;
++    hwaddr poisoned_gpa;
++    RasDoneEntry *done;
++    bool migrated;
++    bool was_running;
++
++    /*
++     * Runs while the VM is still running and without the BQL: lets the
++     * architecture wait for the guest to become ready for a new error
++     * notification (the guest cannot make progress once stopped).
++     */
++    if (ras_pre_cb) {
++        ras_pre_cb(req->cpu, req->code);
++    }
++
++    bql_lock();
++    was_running = runstate_is_running();
++    if (was_running) {
++        vm_stop(RUN_STATE_PAUSED);
++    }
++
++    migrated = hugetlb_ras_migrate(req->page_hva, req->page_size,
++                                   req->fault_addr, &poisoned_addr,
++                                   &poisoned_gpa);
++    if (!migrated) {
++        /*
++         * Recovery failed and the poisoned page is still in service;
++         * running on would risk the guest silently consuming bad data.
++         * Kill the VM.
++         */
++        error_report("hugetlb-ras: failed to migrate large page at %p, "
++                     "killing the VM", req->page_hva);
++        exit(1);
++    }
++    info_report("hugetlb-ras: large page at %p (size 0x%zx) migrated",
++                req->page_hva, req->page_size);
++    req->damaged_slot = poisoned_addr;
++
++    /* Notify before resuming, so an AR vCPU takes the SEA on re-entry. */
++    if (ras_post_cb) {
++        ras_post_cb(req->cpu, req->code, req->fault_addr, poisoned_addr,
++                    poisoned_gpa, migrated);
++    }
++
++    /*
++     * Publish the recovery before resuming any vCPU: a late SIGBUS of
++     * the same event (generated by the old page, but processed only
++     * once the parked vCPU runs again) must find the page in ras_done
++     * rather than being queued for a second recovery.
++     */
++    qemu_mutex_lock(&ras_lock);
++    ras_in_flight = g_list_remove(ras_in_flight, req->page_hva);
++    done = g_new(RasDoneEntry, 1);
++    done->page_hva = req->page_hva;
++    /*
++     * What a late duplicate of this event will name: the damaged sub
++     * page when the migration identified one, otherwise the faulting
++     * slot the guest was told about.
++     */
++    done->slot = req->damaged_slot;
++    if (!done->slot) {
++        done->slot = (void *)((uintptr_t)req->fault_addr &
++                              ~(uintptr_t)(qemu_real_host_page_size() - 1));
++    }
++    ras_done = g_list_prepend(ras_done, done);
++    qemu_mutex_unlock(&ras_lock);
++
++    if (was_running) {
++        vm_start();
++    }
++    bql_unlock();
++}
++
++static void *hugetlb_ras_listener(void *opaque)
++{
++    sigset_t set;
++
++    /*
++     * This thread must never take a synchronous SIGBUS: it only reads
++     * the damaged page through the backend file (which yields EIO, not
++     * a signal) and never maps it.
++     */
++    sigemptyset(&set);
++    sigaddset(&set, SIGBUS);
++    pthread_sigmask(SIG_BLOCK, &set, NULL);
++
++    qemu_mutex_lock(&ras_lock);
++    for (;;) {
++        HugetlbRasReq *req;
++
++        while (QLIST_EMPTY(&ras_queue)) {
++            qemu_cond_wait(&ras_cond, &ras_lock);
++        }
++        req = QLIST_FIRST(&ras_queue);
++        QLIST_REMOVE(req, entry);
++        qemu_mutex_unlock(&ras_lock);
++
++        hugetlb_ras_process(req);
++        g_free(req);
++
++        qemu_mutex_lock(&ras_lock);
++    }
++    return NULL;
++}
++
++static gpointer hugetlb_ras_init_once(gpointer unused)
++{
++    qemu_mutex_init(&ras_lock);
++    qemu_cond_init(&ras_cond);
++    qemu_thread_create(&ras_thread, "hugetlb-ras", hugetlb_ras_listener,
++                       NULL, QEMU_THREAD_DETACHED);
++    return NULL;
++}
++
++bool hugetlb_ras_handle(CPUState *cpu, int sigbus_code, void *addr)
++{
++    RAMBlock *rb;
++    ram_addr_t offset;
++    size_t page_size;
++    void *page_hva;
++    HugetlbRasReq *req;
++    GList *l;
++    bool handled = false;
++
++    g_once(&ras_once, hugetlb_ras_init_once, NULL);
++
++    rb = qemu_ram_block_from_host(addr, false, &offset);
++    if (!rb) {
++        return false;
++    }
++    page_size = qemu_ram_pagesize(rb);
++    if (page_size <= qemu_real_host_page_size()) {
++        return false;
++    }
++    if (!qemu_ram_is_shared(rb) || qemu_ram_get_fd(rb) < 0) {
++        warn_report_once("hugetlb-ras: large page memory error but backend "
++                         "is not a shared file; cannot migrate the page");
++        return false;
++    }
++
++    page_hva = rb->host + (offset & ~(uint64_t)(page_size - 1));
++
++    qemu_mutex_lock(&ras_lock);
++    for (l = ras_done; l; l = l->next) {
++        RasDoneEntry *done = l->data;
++        size_t host_ps;
++        void *slot;
++
++        if (done->page_hva != page_hva) {
++            continue;
++        }
++        host_ps = qemu_real_host_page_size();
++        slot = (void *)((uintptr_t)addr & ~(uintptr_t)(host_ps - 1));
++        if (slot == done->slot) {
++            /*
++             * A late signal of the event that already recovered this
++             * page: AO is the signalfd copy dispatched to the process
++             * leader; AR belongs to a vCPU that consumed the old page
++             * but was parked while the recovery ran.  Nothing new to
++             * record - and an AR consumer needs no SEA from here: it
++             * re-executes the faulting access into the poison trap
++             * region, which delivers it.
++             */
++            qemu_mutex_unlock(&ras_lock);
++            return true;
++        }
++        /*
++         * This page already erred once and was recovered: a second
++         * error on it means several damaged sub pages on one large
++         * page over time, which this base version does not recover.
++         * Kill the VM.
++         */
++        error_report("hugetlb-ras: large page %p was already recovered "
++                     "once and erred again, killing the VM", page_hva);
++        exit(1);
++    }
++    if (g_list_find(ras_in_flight, page_hva)) {
++        /* Same page already being migrated; drop the duplicate. */
++        handled = true;
++    } else if (ras_in_flight) {
++        /*
++         * A different large page faulted while another recovery is still
++         * in flight.  Concurrent multi-page errors are considered
++         * unrecoverable: kill the VM instead of queuing the page.
++         */
++        error_report("hugetlb-ras: large page %p faulted while page %p is "
++                     "still being recovered, killing the VM",
++                     page_hva, ras_in_flight->data);
++        exit(1);
++    } else {
++        req = g_new0(HugetlbRasReq, 1);
++        req->page_hva = page_hva;
++        req->fault_addr = addr;
++        req->page_size = page_size;
++        req->cpu = cpu;
++        req->code = sigbus_code;
++        ras_in_flight = g_list_prepend(ras_in_flight, page_hva);
++        QLIST_INSERT_HEAD(&ras_queue, req, entry);
++        qemu_cond_signal(&ras_cond);
++        handled = true;
++    }
++    qemu_mutex_unlock(&ras_lock);
++    return handled;
++}
+diff --git a/system/meson.build b/system/meson.build
+index 3a64dd89de1..b98b1704929 100644
+--- a/system/meson.build
++++ b/system/meson.build
+@@ -33,4 +33,4 @@ endif
+ 
+ system_ss.add(when: seccomp, if_true: files('qemu-seccomp.c'))
+ system_ss.add(when: fdt, if_true: files('device_tree.c'))
+-system_ss.add(when: 'CONFIG_LINUX', if_true: files('async-teardown.c'))
++system_ss.add(when: 'CONFIG_LINUX', if_true: files('async-teardown.c', 'hugetlb-ras.c'))
+-- 
+2.50.1 (Apple Git-155)
+

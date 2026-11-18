@@ -1,0 +1,154 @@
+From 92beba63800745ea8deedfb58fbe5a3252679238 Mon Sep 17 00:00:00 2001
+From: renyanyi <renyanyi@huawei.com>
+Date: Fri, 6 Nov 2026 19:47:51 +0800
+Subject: [PATCH 33/41] tests: acpi: update expected DSDT blobs for APEI error
+ device
+
+The GED error device support wires an APEI error device (Device GEDD,
+_HID PNP0C33) into the aarch64 virt DSDT and adds a Notify(GEDD, 0x80)
+to the GED _EVT event handler, which changes the generated DSDT AML.
+Regenerate the expected DSDT reference blobs (including the .ub
+variants used by the UEFI-boot qtests) accordingly:
+
+    TEST_ACPI_REBUILD_AML=y QTEST_QEMU_BINARY=./qemu-system-aarch64         tests/qtest/bios-tables-test
+
+Each blob differs from the previous reference by exactly the new GEDD
+device and Notify fragment (+45 bytes); all other ACPI tables are
+unchanged.
+
+Signed-off-by: renyanyi <renyanyi@huawei.com>
+---
+ tests/data/acpi/virt/DSDT                 | Bin 5814 -> 5859 bytes
+ tests/data/acpi/virt/DSDT.acpihmatvirt    | Bin 7323 -> 7368 bytes
+ tests/data/acpi/virt/DSDT.memhp           | Bin 7175 -> 7219 bytes
+ tests/data/acpi/virt/DSDT.pxb             | Bin 8297 -> 8342 bytes
+ tests/data/acpi/virt/DSDT.topology        | Bin 9335 -> 9380 bytes
+ tests/data/acpi/virt/DSDT.ub              | Bin 5898 -> 5943 bytes
+ tests/data/acpi/virt/DSDT.ub.acpihmatvirt | Bin 7407 -> 7452 bytes
+ tests/data/acpi/virt/DSDT.ub.memhp        | Bin 7259 -> 7303 bytes
+ tests/data/acpi/virt/DSDT.ub.numamem      | Bin 5898 -> 5943 bytes
+ tests/data/acpi/virt/DSDT.ub.pxb          | Bin 8381 -> 8426 bytes
+ tests/data/acpi/virt/DSDT.ub.topology     | Bin 9419 -> 9464 bytes
+ 11 files changed, 0 insertions(+), 0 deletions(-)
+
+diff --git a/tests/data/acpi/virt/DSDT b/tests/data/acpi/virt/DSDT
+index 404bc5ac2188d885e28b6c80d499193865cf1c9c..346219331f5439bd882033a60d32634d201887eb 100644
+GIT binary patch
+delta 89
+zcmdm{`&gIDCD<k8u^0mb)6a=q(oB8X8`WQmGWl{&77`0)@?e>qCT1$QKwxrp0+#{<
+rmqMGntBVU)!{pgw($djQk{}*OyoaX?Z-8HbfwQqO14n$QrwaoBl;;>E
+
+delta 42
+ycmaE?yG@tNCD<ion-~KFllw$2X{N@^jp{E&nY=kB3yB3YnoUj@Go8FvOd0?T2Mh`T
+
+diff --git a/tests/data/acpi/virt/DSDT.acpihmatvirt b/tests/data/acpi/virt/DSDT.acpihmatvirt
+index 5f9c0b2d3cdc55949c32d564c92309aa54529d8d..cdc8e3f56b812ca424dce9e173349f9194f67996 100644
+GIT binary patch
+delta 89
+zcmbPjdBT#*CD<k8gbV`%Q~pFQX{P2=8`aNAGx>5({w^KN<iRr8TgFsyfxzVI1TF;z
+rE`>ICR~HwqhRF>w($djQk{}*OyoaX?Z-8HbfwQqO14n$QrwaoBoQD`@
+
+delta 66
+zcmX?MIop!UCD<iowhRLU)4GXV(oAi~H>#hLX7c8k{9QVj(QLAhjHz^VlVm`6kP}C|
+Who=i~fM0-tvw<@MM|`NK3j+Y7wGyHL
+
+diff --git a/tests/data/acpi/virt/DSDT.memhp b/tests/data/acpi/virt/DSDT.memhp
+index d85565e3b7801de346e302e6e88bc76d88f33f27..14938214d94b1a07c361572d5c4affec42b8ccc3 100644
+GIT binary patch
+delta 90
+zcmZp-*lfY&66_LUEW^OS<TsH^nyK%=M)jAXOx`?`g~WoH+}J0lizN##5SUz@z@@;z
+srO@W?>f*xHu=$jjEvs~NlO%}C5%1yY!W-ZhVBl<Q%)k*J>gmD&08~#Gf&c&j
+
+delta 44
+zcmdmN(Qd)z66_MfF2lgU)H;z%nyG2uM)jAXOkUiRg~WoHT-he4izRQqEoRFK01*NV
+AX8-^I
+
+diff --git a/tests/data/acpi/virt/DSDT.pxb b/tests/data/acpi/virt/DSDT.pxb
+index ccb43ab242521cdfc80f6d6b170d2e0818186632..ed6215d21a048c3e4eba1f8a5e3134b4b1d3b7e3 100644
+GIT binary patch
+delta 89
+zcmaFqFwK$6CD<iongRm@llnw1X{JW@jp}pcnS41XAC(Vg@?e=PsbDI&Kwxrp0+#{<
+rmqMGntBVU)!(=}NY3b-DNf3`C-ow*{H^48zz}eWCfg?WD(}e*5EnF6!
+
+delta 42
+ycmbQ{_|k#PCD<h-Q-OhjDQzN`G*b)9M)f)JOx_%mkIDx#noX8cFrA#BAPoQkk_&_Y
+
+diff --git a/tests/data/acpi/virt/DSDT.topology b/tests/data/acpi/virt/DSDT.topology
+index 27fee07b86f6ab1b5672960b9e040fdc82185137..1980d4d61afb37bfee48cde8f84bb5f853d0014f 100644
+GIT binary patch
+delta 89
+zcmezFvBZ<hCD<ioi3$S)li)-yX{LVnjq0nEnS41XUseug@?e>)u3{><Kwxrp0+#{<
+rmqMGntBVU)!{ithY3b-DNf3`C-ow*{H^48zz}eWCfg?WD(}e*5UtSkn
+
+delta 42
+ycmZ4D`Q3xdCD<jTT!n#wDSjfCG*gr7M)g(7Ox_%mFDnN#noZVFF`b;JA`Ji%WDG(8
+
+diff --git a/tests/data/acpi/virt/DSDT.ub b/tests/data/acpi/virt/DSDT.ub
+index afa7f3b07da5ce6be2894bc70e3de114523591b2..2ef02d05dc046f1722cb6630091f251cf3869898 100644
+GIT binary patch
+delta 84
+zcmeCu+pfpu66_LUF3!Nfba^6|G*eUIM)jAXOun3xg~WoHJXj{DiJ1y65SUz@z@@;z
+mrO@W?>f*xHFnP9^tdJy#%@Ob6>B1Y}7hvFQY&?0rSTq2>AQpW9
+
+delta 46
+zcmdn4*QLkh66_MfCC<RWBs7srnyEE!qxwrxCU1_(LSn&;W|Py!Oee1ulb!rjEC>J;
+CC=9;<
+
+diff --git a/tests/data/acpi/virt/DSDT.ub.acpihmatvirt b/tests/data/acpi/virt/DSDT.ub.acpihmatvirt
+index 4500a1699b7f4e19b9dabd9d00d23029a793074d..564c025da2e423e03e33a52300fa56b30c879b00 100644
+GIT binary patch
+delta 84
+zcmaEFIme32CD<iIMwWqr$!a2(G*kQejq2y5nS41Xf0qts@?e?lEn_OUKwxrp0+#{<
+mmqMGntBVU)!{i1TSs_Ufn<L)C(}g#{FTlXr*m&|3nP>p*lou%g
+
+delta 63
+zcmbPZ_1==pCD<k8y$k~bQ`JN+X{N3-8`aNAGkJ4N{w^KNXg1kL##AJ_NirZj$cZD~
+T!_$Q~z%RhS*}!@7L78X(f)o>P
+
+diff --git a/tests/data/acpi/virt/DSDT.ub.memhp b/tests/data/acpi/virt/DSDT.ub.memhp
+index abaa7a991b065b8d708dd37fbb37eccac509108e..6f182bb28ed70fcb3908b8fd43de9607f178515f 100644
+GIT binary patch
+delta 84
+zcmca@(Qe7*66_MvF2lgUq&bmGnyKm7M)jAXOx`?`g~WoH+}J0lizN##5SUz@z@@;z
+mrO@W?>f*xHu=$jjJ*$u;h{F-@;pxH~;1^)vY-~J9CK>?UaTc%u
+
+delta 48
+zcmZp-yluhd66_KZEyKXT6gZJfnyKyZM)jAXOkUiRg~WoHT-he4izRQqEoRR;*;FP7
+E08|PM@c;k-
+
+diff --git a/tests/data/acpi/virt/DSDT.ub.numamem b/tests/data/acpi/virt/DSDT.ub.numamem
+index afa7f3b07da5ce6be2894bc70e3de114523591b2..2ef02d05dc046f1722cb6630091f251cf3869898 100644
+GIT binary patch
+delta 84
+zcmeCu+pfpu66_LUF3!Nfba^6|G*eUIM)jAXOun3xg~WoHJXj{DiJ1y65SUz@z@@;z
+mrO@W?>f*xHFnP9^tdJy#%@Ob6>B1Y}7hvFQY&?0rSTq2>AQpW9
+
+delta 46
+zcmdn4*QLkh66_MfCC<RWBs7srnyEE!qxwrxCU1_(LSn&;W|Py!Oee1ulb!rjEC>J;
+CC=9;<
+
+diff --git a/tests/data/acpi/virt/DSDT.ub.pxb b/tests/data/acpi/virt/DSDT.ub.pxb
+index 430e9bde9817dfd8fc92b1fcd245c88584b82330..6674a87cec92b4c5e14b130bdb7b9cb81a898057 100644
+GIT binary patch
+delta 84
+zcmdn%_{x#XCD<k8l>!3;)8~m?(oC&98`bB?Gx>5(J}Mu~<iRpoQo&SkfxzVI1TF;z
+mE`>ICR~HwqhRJ>kvO<y|Hb=aNrwea@Ux0zLvGL?2g=hd4&=)fR
+
+delta 46
+zcmaFmxYv=(CD<iouL1)DlhH&jX{HX&jp}pcnY=kBAC(VgG@C4?U^+QLL3Z*Cg&+Vz
+Cmko6Q
+
+diff --git a/tests/data/acpi/virt/DSDT.ub.topology b/tests/data/acpi/virt/DSDT.ub.topology
+index 879719377d5a4ff2a517e81ff5b834af63f40c48..e8396f985a2670e7607faa343f71357c8695cb83 100644
+GIT binary patch
+delta 84
+zcmX@@`NNaTCD<k8hYAA&)0>H0(oD_18`W1SGx>5(zN{R~<iRpoUBy&zfxzVI1TF;z
+mE`>ICR~HwqhRHE1vO<y|Hb=aNrwea@Ux0zLvGL>rm1qD(m>2^9
+
+delta 46
+zcmez2dD@f9CD<k8v<d?QllDX|X{I)>jq0nEnY=kBUseugG@GoUVmdibMRxKsl^_6C
+ClMY1y
+
+-- 
+2.50.1 (Apple Git-155)
+
