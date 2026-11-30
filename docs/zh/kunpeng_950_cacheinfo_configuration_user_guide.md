@@ -87,7 +87,7 @@
    git status --short
    ```
 
-2. 在qemu源码根目录执行以下命令，合入VF ITS补丁。
+2. 在qemu源码根目录执行以下命令，合入特性补丁。
 
    ```bash
     git am --reject ~/patch目录/[cacheinfo-configuration]0001-qapi-qom-Define-cache-enumeration-and-properties-for.patch                         
@@ -105,7 +105,7 @@
     git am --reject ~/patch目录/[cacheinfo-configuration-bugfix]0001-qemu-arm64-replace-malloc-with-g_new0-in-PPTT-cache-.patch
    ```
 
-3. 在libvirt源码根目录执行以下命令，合入VF ITS补丁。
+3. 在libvirt源码根目录执行以下命令，合入特性补丁。
 
    ```bash
     git am --reject ~/patch目录/[cacheinfo-configuration]0001-libvirt-Support-specifying-the-cache-size-presented-.patch
