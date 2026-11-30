@@ -1,12 +1,16 @@
 # VF ITS Selection User Guide
 
+<!-- md-trans-meta sourceCommit=b490032182e59ed200baa88c44c3f93b8134b613 translatedAt=2026-11-06T08:17:11.032Z pushedAt=2026-11-09T07:35:49.238Z nl=2 -->
+
+This document describes how to deploy and use the VF ITS selection feature on Kunpeng 950 servers. It explains how to configure a group of interrupt translation services (ITSs) that can be used by virtual functions (VFs) for a physical function (PF) through a PF-level sysfs interface and verify whether the configuration takes effect. This document is intended for users who need to use this feature on Kunpeng 950 servers.
+
 ## Introduction
 
 ### Overview
 
 This document describes how to deploy and use the VF ITS selection feature on Kunpeng 950 servers.
 
-On a server platform that supports multiple interrupt translation services (ITSs), virtual functions (VFs) created under a physical function (PF) of a physical peripheral component interconnect (PCI) device inherit the I/O Remapping Table (IORT)/PCI device interrupt domain parsing path by default. This default path forces VFs to select the same ITS as the PF. When the ITS used by the PF is overloaded, the VF performance is affected.
+On a server platform that supports multiple ITSs, VFs created under a PF of a physical peripheral component interconnect (PCI) device inherit the I/O Remapping Table (IORT)/PCI device interrupt domain parsing path by default. This default path forces VFs to select the same ITS as the PF. When the ITS used by the PF is overloaded, the VF performance is affected.
 
 The VF ITS selection feature provides a PF-level sysfs interface, which allows users to configure a group of ITSs that can be used by VFs for a PF (by specifying the ITS raw indexes). Before accepting the configuration, the kernel verifies the configuration based on the ITS currently used by the PF, platform topology rules, and the chip capability trustlist. The configuration is saved and takes effect during subsequent VF enumeration only when all conditions are met.
 
@@ -54,20 +58,20 @@ Before enabling this feature, ensure that the hardware and software environments
 
 **Hardware Requirements**
 
-| Item| Description|
+| Item | Description |
 |--|--|
-| Processor| Kunpeng 950|
-| PCIe device| NVMe drive or PCIe NIC|
+| Processor | Kunpeng 950 processor |
+| PCIe device | NVMe drive or PCIe NIC |
 
 **Software Requirements**
 
-| Item| Version or Description|
+| Item | Version or Description |
 |--|--|
-| OS | openEuler 24.03 SP3|
-| Kernel source code baseline| OLK-6.6 6.6.0-133.0.0 |
-| libvirt | 9.1.0 (Yum repository) |
-| QEMU| 8.2.0 (Yum repository) |
-| BIOS| 10.79 |
+| OS | openEuler 24.03 LTS SP3 |
+| Kernel source code baseline | OLK-6.6 6.6.0-133.0.0  |
+| libvirt | 9.1.0 (Yum repository)  |
+| QEMU | 8.2.0 (Yum repository)  |
+| BIOS | 10.79  |
 
 ## Obtaining and Applying Related Patches
 
@@ -96,7 +100,7 @@ git branch --show-current
 
 The expected output is as follows:
 
-```text
+```output
 OLK-6.6
 ```
 
@@ -139,7 +143,7 @@ git status --short
 
 ### Compiling the RPM Package
 
-Run the following command in the root directory of the kernel source code:
+Run the following commands in the root directory of the kernel source code:
 
 ```bash
 make binrpm-pkg -j$(nproc)
@@ -149,7 +153,7 @@ The build time depends on the server configuration, kernel configuration, and nu
 
 ### Installing the RPM Package
 
-Install the new kernel package according to the actual name of the generated RPM file. The following command is only an example. Before running the command, ensure that the kernel RPM package is the current build product.
+Install the new kernel package according to the actual name of the generated RPM file. The following command is only an example. Before running the command, ensure that the kernel RPM package is the current build output.
 
 ```bash
 sudo rpm -ivh <Kernel_RPM_name> --force
@@ -313,7 +317,7 @@ dmesg | grep -E 'VF ITS|VF uses ITS raw index|sriov_vf_its_indices|ITS raw index
 
 When a VF successfully parses the target ITS, the common log output format is similar to the following:
 
-```text
+```output
 VF uses ITS raw index <n> base <base_addr>
 ```
 
@@ -349,28 +353,28 @@ You are advised to check whether the VF ITS configuration takes effect in the fo
 
 1. Check whether the PF node exists.
 
-      ```bash
-      ls /sys/bus/pci/devices/${PF_BDF}/sriov_vf_its_indices
-      ```
+   ```bash
+   ls /sys/bus/pci/devices/${PF_BDF}/sriov_vf_its_indices
+   ```
 
 2. Check whether the current configuration has been written.
 
-      ```bash
-      cat /sys/bus/pci/devices/${PF_BDF}/sriov_vf_its_indices
-      cat /sys/bus/pci/devices/${PF_BDF}/sriov_numvfs
-      ```
+   ```bash
+   cat /sys/bus/pci/devices/${PF_BDF}/sriov_vf_its_indices
+   cat /sys/bus/pci/devices/${PF_BDF}/sriov_numvfs
+   ```
 
 3. Check whether VFs have been generated.
 
-      ```bash
-      ls -l /sys/bus/pci/devices/${PF_BDF}/virtfn*
-      ```
+   ```bash
+   ls -l /sys/bus/pci/devices/${PF_BDF}/virtfn*
+   ```
 
 4. Check run logs.
 
-      ```bash
-      dmesg | grep -E 'VF uses ITS raw index|failed to resolve VF ITS raw index|VF ITS selection'
-      ```
+   ```bash
+   dmesg | grep -E 'VF uses ITS raw index|failed to resolve VF ITS raw index|VF ITS selection'
+   ```
 
 ### Failed to Write Configuration When `sriov_numvfs != 0`
 
@@ -432,7 +436,7 @@ The target ITS and the current ITS of the PF are not in the same socket, or the 
 Determine the current ITS used by the PF, and then select the candidate raw index again based on the current platform rules.
 
 - If the PF is in the slot of ITS A, only ITS A of the same socket can be selected.
-- If the PF is in the slot of ITS B, ITS C, or ITS D, only ITS B, ITS C, or ITS D of the same socket can be selected.
+- If the PF is in the slot of ITS B, ITS C, or ITS D, only ITS B, ITS C, or ITS D of the same socket can be selected, respectively.
 - Cross-socket selection is not allowed.
 
 ### The Current ITS Chip of the PF Does Not Meet the `GITS_IIDR == 0x00070736U` Requirement
@@ -477,13 +481,19 @@ Check the configuration values, the raw index mapping table of the current platf
 
 ## Acronyms and Abbreviations
 
-| Acronym/Abbreviation| Full Spelling|
-|--|--|
-| BDF | Bus, Device, and Function |
-| IORT | I/O Remapping Table |
-| ITS | interrupt translation service|
-| MSI | message-signaled interrupt|
-| MSI-X | extended message-signaled interrupt|
-| PF | physical function|
-| SR-IOV | single root I/O virtualization|
-| VF | virtual function|
+| Acronym/Abbreviation | Full Spelling | Description |
+|--|--|--|
+| BDF | Bus, Device, and Function | Bus, device, and function number of a PCI device. |
+| IORT | I/O Remapping Table | A table in ACPI, which describes I/O remapping and interrupt topology relationships. |
+| ITS | interrupt translation service | A component used for MSI/MSI-X translation in GICv3. |
+| MSI | message-signaled interrupt | Message-signaled interrupt. |
+| MSI-X | extended message-signaled interrupt | An extended form of MSI. |
+| PF | physical function | Physical function in SR-IOV. |
+| SR-IOV | single root I/O virtualization | Single root I/O virtualization technology. |
+| VF | virtual function | Virtual function created by the PF in SR-IOV. |
+
+## Change History
+
+|Version|Date|Description|
+|-------|-------|-------|
+|01|2026-06-30|This is the first official release.|

@@ -20,7 +20,7 @@
 
 | 项目 | 版本或说明 |
 |--|--|
-| OS | openEuler 2403 SP3 |
+| OS | openEuler 24.03 SP3 |
 | qemu | 8.2.0 |
 | libvirt | 9.10.0 |
 
@@ -87,7 +87,7 @@
    git status --short
    ```
 
-2. 在qemu源码根目录执行以下命令，按邮件补丁流合入VF ITS补丁。
+2. 在qemu源码根目录执行以下命令，合入VF ITS补丁。
 
    ```bash
     git am --reject ~/patch目录/[cacheinfo-configuration]0001-qapi-qom-Define-cache-enumeration-and-properties-for.patch                         
@@ -105,7 +105,7 @@
     git am --reject ~/patch目录/[cacheinfo-configuration-bugfix]0001-qemu-arm64-replace-malloc-with-g_new0-in-PPTT-cache-.patch
    ```
 
-3. 在libvirt源码根目录执行以下命令，按邮件补丁流合入VF ITS补丁。
+3. 在libvirt源码根目录执行以下命令，合入VF ITS补丁。
 
    ```bash
     git am --reject ~/patch目录/[cacheinfo-configuration]0001-libvirt-Support-specifying-the-cache-size-presented-.patch
@@ -277,7 +277,6 @@
 * 缓存信息配置功能仅支持KVM虚拟化，且使用qemu作为虚拟化平台。
 * 缓存信息通过ACPI注入虚拟机，理论上可支持ACPI平台虚拟化，但当前仅对ARM架构生效。
 * 不支持非对称处理器的硬件平台注入缓存信息。
-* 功能需要向vcpu注入CLIDR寄存器，需确保内核包含特定版本补丁。
 * guest OS的内核配置需打开相关调度域功能开关。
 * 下一级缓存存在时，上一级缓存必须存在，否则虚拟机启动时会报错并停止。
 * 若使用的qemu不支持缓存信息参数，将触发默认报错机制并停止虚拟机启动。

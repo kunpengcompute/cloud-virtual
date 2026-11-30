@@ -1,5 +1,9 @@
 # VM Cache Information Configuration User Guide
 
+<!-- md-trans-meta sourceCommit=b490032182e59ed200baa88c44c3f93b8134b613 translatedAt=2026-11-06T08:17:04.653Z pushedAt=2026-11-09T03:01:08.862Z nl=2 -->
+
+This document describes how to configure cache information for virtual machines (VMs), including obtaining and applying cacheinfo patches, compiling QEMU and libvirt, configuring cache information through libvirt XML, and verifying the configuration results. It is intended for users who need to inject cache information into VMs.
+
 ## Function Description
 
 After a VM user sets the VM cache information, this function injects detailed cache information into the VM so that the VM OS kernel can correctly identify the CPU cluster (CCL)-level scheduling domain, improving the kernel scheduling efficiency.
@@ -10,17 +14,17 @@ Before enabling this feature, ensure that the hardware and software environments
 
 **Hardware Requirements**
 
-| Item| Description|
+| Item | Description |
 |--|--|
-| Processor| New Kunpeng 920 processor model or Kunpeng 950 processor|
+| Processor | New Kunpeng 920 processor model or Kunpeng 950 processor |
 
 **Software Requirements**
 
-| Item| Version or Description|
+| Item | Version or Description |
 |--|--|
-| OS | openEuler 24.03 SP3|
-| QEMU| 8.2.0 |
-| libvirt | 9.1.0 |
+| OS | openEuler 24.03 LTS SP3 |
+| QEMU | 8.2.0 |
+| libvirt | 9.10.0 |
 
 ## Software Compilation
 
@@ -28,10 +32,10 @@ Before enabling this feature, ensure that the hardware and software environments
 
 1. To obtain the cacheinfo patches, visit:
 
-    | Item| Patch Link|
+    | Item | Patch Link |
     |--|--|
-    | QEMU| [Link](https://gitcode.com/boostkit/cloud-virtual/tree/master/qemu/qemu-8.2.0)|
-    | libvirt | [Link](https://gitcode.com/boostkit/cloud-virtual/tree/master/libvirt/libvirt-9.10.0)|
+    | QEMU | [Link](https://gitcode.com/boostkit/cloud-virtual/tree/master/qemu/qemu-8.2.0) |
+    | libvirt | [Link](https://gitcode.com/boostkit/cloud-virtual/tree/master/libvirt/libvirt-9.10.0) |
 
 2. Obtain the following 11 patch files for libvirt and ensure that their application sequence remains unchanged.
 
@@ -47,7 +51,7 @@ Before enabling this feature, ensure that the hardware and software environments
    10. `[cacheinfo-configuration]0010-libvirt-fix-Wshadow-error-by-renaming-local-variable.patch`
    11. `[cacheinfo-configuration]0011-libvirt-fix-symbol-sorting-in-libvirt_private.syms-m.patch`
 
-3. Obtain the following 12 patch files for QEMU and ensure that their application sequence remains unchanged.
+3. Obtain the following 13 patch files for QEMU and ensure that their application sequence remains unchanged.
 
    1. `[cacheinfo-configuration]0001-qapi-qom-Define-cache-enumeration-and-properties-for.patch`
    2. `[cacheinfo-configuration]0002-qemu-Support-specifying-the-cache-size-presented-to-.patch`
@@ -61,16 +65,17 @@ Before enabling this feature, ensure that the hardware and software environments
    10. `[cacheinfo-configuration]0010-qemu-arm64-add-cache_supported-for-all-cache-levels-.patch`
    11. `[cacheinfo-configuration]0011-qemu-arm64-fix-CLIDR-injection-write-to-cpreg_values.patch`
    12. `[cacheinfo-configuration]0012-qemu-arm64-move-CLIDR-injection-after-kvm_arm_writab.patch`
+   13. `[cacheinfo-configuration-bugfix]0001-qemu-arm64-replace-malloc-with-g_new0-in-PPTT-cache-.patch`
 
 ### Obtaining the QEMU and libvirt Source Code
 
-1. Switch to the `qemu-8.2.0` branch and clone the QEMU source code.
+1. Clone the QEMU source code from the `qemu-8.2.0` branch.
 
     ```bash
     git clone https://gitcode.com/openeuler/qemu.git -b qemu-8.2.0
     ```
 
-2. Switch to the `libvirt-9.10.0` branch and clone the libvirt source code.
+2. Clone the libvirt source code from the `libvirt-9.10.0` branch.
 
     ```bash
     git clone https://gitcode.com/openeuler/libvirt.git -b libvirt-9.10.0
@@ -87,34 +92,35 @@ Before enabling this feature, ensure that the hardware and software environments
 2. Run the following commands in the root directory of the QEMU source code to apply the feature patches:
 
    ```bash
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0001-qapi-qom-Define-cache-enumeration-and-properties-for.patch                        
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0002-qemu-Support-specifying-the-cache-size-presented-to-.patch                        
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0003-qemu-arm64-resolve-code-conflicts.patch                                           
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0004-qemu-arm64-add-ut-for-smp-cache-info.patch                                        
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0005-qemu-arm64-fix-ut-for-smp-cache-info.patch                                        
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0006-qemu-arm64-add-SMP-cache-topology-and-PPTT-support.patch                          
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0007-qemu-arm64-fix-lint-DEFINE_TYPES-and-magic-numbers-i.patch                        
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0008-qemu-arm64-fix-lint-extract-smp_cache-init-and-remov.patch                        
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0009-qemu-arm64-remove-CacheBindProcessHierarchy-enum-and.patch                        
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0010-qemu-arm64-add-cache_supported-for-all-cache-levels-.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0011-qemu-arm64-fix-CLIDR-injection-write-to-cpreg_values.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0012-qemu-arm64-move-CLIDR-injection-after-kvm_arm_writab.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0001-qapi-qom-Define-cache-enumeration-and-properties-for.patch                         
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0002-qemu-Support-specifying-the-cache-size-presented-to-.patch                         
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0003-qemu-arm64-resolve-code-conflicts.patch                                            
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0004-qemu-arm64-add-ut-for-smp-cache-info.patch                                         
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0005-qemu-arm64-fix-ut-for-smp-cache-info.patch                                         
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0006-qemu-arm64-add-SMP-cache-topology-and-PPTT-support.patch                           
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0007-qemu-arm64-fix-lint-DEFINE_TYPES-and-magic-numbers-i.patch                         
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0008-qemu-arm64-fix-lint-extract-smp_cache-init-and-remov.patch                         
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0009-qemu-arm64-remove-CacheBindProcessHierarchy-enum-and.patch                         
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0010-qemu-arm64-add-cache_supported-for-all-cache-levels-.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0011-qemu-arm64-fix-CLIDR-injection-write-to-cpreg_values.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0012-qemu-arm64-move-CLIDR-injection-after-kvm_arm_writab.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration-bugfix]0001-qemu-arm64-replace-malloc-with-g_new0-in-PPTT-cache-.patch
    ```
 
 3. Run the following commands in the root directory of the libvirt source code to apply the feature patches:
 
    ```bash
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0001-libvirt-Support-specifying-the-cache-size-presented-.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0002-fix-some-enumeration-value-not-handled-in-switch.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0003-libvirt-add-cacheinfo-parmater-details-support.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0004-libvirt-add-cacheinfo-parmater-UT.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0005-libvirt-rename-cacheinfo-name-to-cache-extract-macro.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0006-libvirt-fix-missing-rename-and-enum-cases.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0007-libvirt-eliminate-void-parameter-in-cpuTestCacheInfo.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0008-libvirt-change-QEMU-smp-cache-command-line-parameter.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0009-libvirt-rename-cacheinfo-location-to-topology-add-mo.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0010-libvirt-fix-Wshadow-error-by-renaming-local-variable.patch
-    git am --reject ~/<Patch_directory>/[cacheinfo-configuration]0011-libvirt-fix-symbol-sorting-in-libvirt_private.syms-m.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0001-libvirt-Support-specifying-the-cache-size-presented-.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0002-fix-some-enumeration-value-not-handled-in-switch.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0003-libvirt-add-cacheinfo-parmater-details-support.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0004-libvirt-add-cacheinfo-parmater-UT.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0005-libvirt-rename-cacheinfo-name-to-cache-extract-macro.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0006-libvirt-fix-missing-rename-and-enum-cases.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0007-libvirt-eliminate-void-parameter-in-cpuTestCacheInfo.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0008-libvirt-change-QEMU-smp-cache-command-line-parameter.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0009-libvirt-rename-cacheinfo-location-to-topology-add-mo.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0010-libvirt-fix-Wshadow-error-by-renaming-local-variable.patch
+    git am --reject ~/<patch_directory>/[cacheinfo-configuration]0011-libvirt-fix-symbol-sorting-in-libvirt_private.syms-m.patch
    ```
 
 ### Compiling QEMU and libvirt
@@ -142,15 +148,15 @@ Configure cache information using the libvirt XML file.
 1. Edit the VM configuration file.
 
     ```bash
-    virsh edit <vm name>
+    virsh edit <VM_name>
     ```
 
-    Configure the cache information for high-specifications VMs using new Kunpeng 920 processor models by referring to the following example. (The parameters are for reference only. Set the parameters based on actual conditions.)
+    Configure the cache information for high-specification VMs using new Kunpeng 920 processor models by referring to the following example. (The parameters are for reference only. Set the parameters based on actual conditions.)
 
     ```xml
         ...
         <devices>
-          <emulator>"Path to the compiled qemu-system-aarch64 file"</emulator>
+          <emulator>"Path to the previously compiled qemu-system-aarch64 file"</emulator>
         </devices>
         <cpu mode='host-passthrough' migratable='off'>
           <topology sockets='2' dies='1' clusters='10' cores='4' threads='2'/>
@@ -162,12 +168,12 @@ Configure cache information using the libvirt XML file.
         ...
     ```
 
-    Configure the cache information for high-specifications VMs using Kunpeng 950 processors by referring to the following example. (The parameters are for reference only. Set the parameters based on actual conditions.)
+    Configure the cache information for high-specification VMs using Kunpeng 950 processors by referring to the following example. (The parameters are for reference only. Set the parameters based on actual conditions.)
 
     ```xml
         ...
         <devices>
-          <emulator>"Path to the compiled qemu-system-aarch64 file"</emulator>
+          <emulator>"Path to the previously compiled qemu-system-aarch64 file"</emulator>
         </devices>
         <cpu mode='host-passthrough' migratable='off'>
           <topology sockets='2' dies='1' clusters='6' cores='8' threads='2'/>
@@ -212,13 +218,13 @@ Configure cache information using the libvirt XML file.
     To further verify the details of each parameter, you can use sysfs to view the parameters one by one. The queried values should be the same as those configured in `<cacheinfo>` of the XML file. The following uses `cpu0` as an example. You can check any vCPU.
 
     ```bash
-    # Viewing the overview of all cache levels
+    # View the overview of all cache levels.
     ls /sys/devices/system/cpu/cpu0/cache/
     ```
 
     The expected output is similar to the following:
 
-    ```text
+    ```output
     index0  index1  index2  index3
     ```
 
@@ -274,5 +280,11 @@ Configure cache information using the libvirt XML file.
 * Cache information is injected into VMs through Advanced Configuration and Power Interface (ACPI). Theoretically, ACPI platform virtualization is supported. However, this function is currently valid only for the Arm architecture.
 * Cache information cannot be injected into VMs on hardware platforms using asymmetric processors.
 * The related scheduling domain functions must be enabled in the kernel configuration of the guest OS.
-* If an upper-level cache exists, its lower-level cache must exist. Otherwise, an error will be reported and the VM will stop during startup.
+* If a lower-level cache exists, its upper-level cache must exist. Otherwise, an error will be reported and the VM will stop during startup.
 * If the used QEMU does not support the cache information parameters, the default error reporting mechanism will be triggered and the VM startup will be stopped.
+
+## Change History
+
+|Version|Date|Description|
+|-------|-------|-------|
+|01|2026-06-30|This is the first official release.|
