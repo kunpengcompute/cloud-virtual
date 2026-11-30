@@ -20,7 +20,7 @@
 
 | 项目 | 版本或说明 |
 |--|--|
-| OS | openEuler 24.03 SP3 |
+| OS | openEuler 24.03 LTS SP3 |
 | qemu | 8.2.0 |
 | libvirt | 9.10.0 |
 
