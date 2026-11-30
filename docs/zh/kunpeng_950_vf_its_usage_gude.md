@@ -65,11 +65,11 @@ VF ITS新特性使用PF设备路径下的sysfs节点：
 
 | 项目 | 版本或说明 |
 |--|--|
-| OS | `openEuler 24.03 LTS SP3` |
-| 内核源码基线 | `OLK-6.6 6.6.0-133.0.0`  |
-| libvirt | `9.1.0（yum源）`  |
-| qemu | `8.2.0（yum源）`  |
-| bios版本 | `10.79`  |
+| OS | openEuler 24.03 LTS SP3 |
+| 内核源码基线 | OLK-6.6 6.6.0-133.0.0|
+| libvirt | 9.1.0（yum源）  |
+| qemu | 8.2.0（yum源）  |
+| bios版本 | 10.79|
 
 ## 获取并合入VF ITS补丁
 
