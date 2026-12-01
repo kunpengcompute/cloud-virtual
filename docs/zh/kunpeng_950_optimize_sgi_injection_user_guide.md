@@ -6,9 +6,7 @@
 
 ### 简介
 
-本文介绍如何在鲲鹏950处理器中部署和使用SGI注入亲和性优化特性。
-
-在ARM64 KVM虚拟化中，虚拟机通过写ICC_SGI1R_EL1寄存器向目标vCPU发送SGI（Software Generated Interrupt，软件生成中断）。当Guest发送SGI时，KVM需要在宿主机侧根据亲和性信息计算目标MPID，再按照MPID遍历所有vCPU逐一匹配，时间复杂度为O(n)。当vCPU数量较多时，每次SGI投递都需要全量遍历，成为性能瓶颈。
+在ARM64 KVM虚拟化中，虚拟机通过写ICC_SGI1R_EL1寄存器向目标vCPU发送SGI（Software Generated Interrupt，软件生成中断）。当Guest发送SGI时，KVM需要在宿主机侧根据亲和性信息计算目标MPIDR，再按照MPIDR遍历所有vCPU逐一匹配，时间复杂度为O(n)。当vCPU数量较多时，每次SGI投递都需要全量遍历，成为性能瓶颈。
 
 SGI注入亲和性优化特性通过在VM首次运行时预计算MPIDR到vCPU索引的压缩映射表（`kvm_mpidr_data`），将SGI分发路径从O(n)遍历优化为O(1)直接查找，显著降低SGI投递延迟。
 
@@ -26,7 +24,7 @@ SGI注入亲和性优化特性由MPIDR映射初始化模块、快速查找模块
 
 1. VM首次运行时，`kvm_init_mpidr_data`分析所有vCPU的MPIDR，构造压缩映射表。
 2. Guest写ICC_SGI1R_EL1触发SGI分发。
-3. KVM根据亲和性信息计算目标MPID，通过映射表直接查找对应vCPU。
+3. KVM根据亲和性信息计算目标MPIDR，通过映射表直接查找对应vCPU。
 4. 调用`vgic_v3_queue_sgi`向目标vCPU投递中断。
 
 ## 环境要求
@@ -43,7 +41,7 @@ SGI注入亲和性优化特性由MPIDR映射初始化模块、快速查找模块
 
 | 项目 | 版本或说明                    |
 |--|--------------------------|
-| OS | openEuler 2403 LTS SP3 |
+| OS | openEuler 24.03 LTS SP3 |
 | 内核源码基线 | OLK-6.6 6.6.0-135.0.0  |
 
 ## 获取并合入SGI优化补丁

@@ -36,7 +36,7 @@
 
 | 项目 | 版本或说明 |
 |--|--|
-| OS | openEuler 2403 LTS SP3 |
+| OS | openEuler 24.03 LTS SP3 |
 | 内核源码基线 | OLK-6.6 6.6.0-132.0.0 |
 | libvirt | 9.10.0（yum源） |
 | qemu | 8.2.0（yum源） |

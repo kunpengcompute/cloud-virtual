@@ -1,6 +1,8 @@
 # VM Huge-Page Memory Configuration Reduction Feature Guide
 
-<!-- md-trans-meta sourceCommit=f3053cc78eaa12d3fe1a1b36a39ebd2fa95be799 translatedAt=2026-09-11T08:39:12.179Z pushedAt=2026-09-15T07:05:54.693Z -->
+<!-- md-trans-meta sourceCommit=acc554bd6e4acac0dc42840ac50ef677ed7ab6e9 translatedAt=2026-11-06T08:18:48.150Z pushedAt=2026-11-10T01:27:04.626Z nl=2 -->
+
+This document describes the VM huge-page memory configuration reduction feature. The feature uses the ZRAM module to compress and store the cold-page memory of VMs, and uses the Kunpeng Accelerator Engine (KAE) to improve the compression efficiency. This document is intended for users who deploy and use this feature on Kunpeng servers and need to deploy more VMs with limited physical memory.
 
 ## Feature Description
 
@@ -8,7 +10,7 @@
 
 This document describes how to deploy and use the VM huge-page memory configuration reduction feature on a Kunpeng server.
 
-The memory price in the current market keeps increasing. To reduce the VM memory overhead and improve the physical memory utilization, technical measures need to be taken to optimize the memory configuration. This feature uses the ZRAM module to compress and store the cold-page memory of VMs, and uses the Kunpeng Accelerator Engine (KAE) to improve the compression efficiency. In addition, this feature allows huge-page memory to be swappable. This implements efficient utilization of memory resources, so that more VMs can be deployed with limited physical memory.
+The memory price in the current market keeps increasing. To reduce the VM memory overhead and improve the physical memory utilization, technical measures need to be taken to optimize the memory configuration. This feature uses the ZRAM module to compress and store the cold-page memory of VMs, and uses the KAE to improve the compression efficiency. In addition, this feature allows huge-page memory to be swappable. This implements efficient utilization of memory resources, so that more VMs can be deployed with limited physical memory.
 
 ### Function Architecture
 
@@ -36,14 +38,32 @@ Before enabling this feature, ensure that the hardware and software environments
 
 | Item| Version or Description|
 |--|--|
-| OS | openEuler 24.03 LTS SP3|
-| Kernel source code baseline| OLK-6.6 6.6.0-132.0.0|
-| libvirt | 9.10.0 (Yum repository)|
-| QEMU| 8.2.0 (Yum repository)|
-| memlink | 1.0.0-214 (Yum repository) |
-| Redis| 6.2.0 (You can install any version by yourself. This document uses 6.2.0 as an example.)|
-| Nginx| 1.24.0 (You can install any version by yourself. This document uses 1.24.0 as an example.)|
-| wrk | 4.1.0 (You can install any version by yourself. This document uses 4.1.0 as an example.)|
+| OS | openEuler 24.03 LTS SP3 |
+| Kernel source code baseline | OLK-6.6 6.6.0-132.0.0 |
+| libvirt | 9.10.0 (Yum repository) |
+| QEMU | 8.2.0 (Yum repository) |
+| memlink | 1.0.0-214 (Yum repository; presented as memlinkd, that is, the memlink daemon) |
+| Redis | 6.2.0 (You can install any version by yourself. This document uses 6.2.0 as an example.) |
+| Nginx | 1.24.0 (You can install any version by yourself. This document uses 1.24.0 as an example.) |
+| wrk | 4.1.0 (You can install any version by yourself. This document uses 4.1.0 as an example.) |
+
+## Software Installation
+
+### Installing Host Software
+
+Install the software packages related to libvirt and QEMU.
+
+    ```bash
+    yum install -y libvirt qemu edk2-aarch64 memlinkd
+    ```
+
+### Installing VM Software
+
+Install the software packages related to Redis, Nginx, and wrk.
+
+    ```bash
+    yum install -y redis nginx wrk
+    ```
 
 ## Software Compilation
 
@@ -66,7 +86,7 @@ yum -y install rpm-build openssl-devel bc rsync gcc gcc-c++ flex bison m4 git gl
     git checkout ce07ff4681bc4d83315681ae78e0b7ef1a5bd315
     ```
 
-2. Obtain the patch files that allow the huge-page memory to support the reclaim function and ZRAM to support KAE.
+2. Obtain the patch files that allow the huge-page memory to support the reclaim function and ZRAM to support KAE acceleration.
 
     ```bash
     cd /home/
@@ -117,16 +137,23 @@ yum -y install rpm-build openssl-devel bc rsync gcc gcc-c++ flex bison m4 git gl
     rpm -ivh /root/rpmbuild/RPMS/aarch64/kernel-devel-6.6.0+-1.aarch64.rpm --force
     ```
 
-5. Add the huge-page memory parameters to the `/etc/grub2-efi.cfg` file. Adjust the number of huge pages based on the actual environment.
+5. Edit the `/etc/grub2-efi.cfg` file to add huge-page memory parameters for the newly installed kernel. Adjust the number of huge pages according to the actual environment. For reference, see [Enabling Huge Page Memory](https://www.hikunpeng.com/document/detail/en/kunpengcpfs/systuningguide/systemtg/kunpeng_shty_zn_64_005.html).
 
     ```text
     "default_hugepagesz=2M hugepagesz=2M hugepages=131072 hugetlb_swap=on"
     ```
 
-6. Restart the physical machine, replace the kernel, and make the configuration take effect.
+6. Restart the physical machine, switch to the new kernel, and make the configuration take effect.
 
     ```bash
     reboot
+    ```
+
+7. Run the following commands to check whether the newly installed kernel is used and whether the number of huge pages is consistent with the configuration.
+
+    ```bash
+    uname -a
+    cat /proc/meminfo | grep Huge
     ```
 
 ### (Optional) Upgrading the Guest Kernel Version
@@ -187,33 +214,15 @@ This tool is used only for function demonstration. It provides the methods of us
     gcc *reclaim.c -o reclaim  $(pkg-config --cflags --libs glib-2.0) -lvirt -lnuma -lmemlink_sdk -lboundscheck
     ```
 
-## Software Installation
-
-### Installing Host Software
-
-Install the software packages related to libvirt and QEMU.
-
-    ```bash
-    yum install -y libvirt qemu edk2-aarch64 memlinkd
-    ```
-
-### Installing VM Software
-
-Install the software packages related to Redis, Nginx, and wrk.
-
-    ```bash
-    yum install -y redis nginx wrk
-    ```
-
 ## Feature Usage
 
 ### Configuring the Number of Huge Pages
 
 During the test, you can dynamically adjust the number of huge pages on each NUMA node as required. For example, you can change the number of huge pages on node 0 to 10000.
 
-    ```bash
-    echo 10000 > /sys/devices/system/node/node0/hugepages/hugepages-2048kB/nr_hugepages
-    ```
+```bash
+echo 10000 > /sys/devices/system/node/node0/hugepages/hugepages-2048kB/nr_hugepages
+```
 
 ### Configuring the VM
 
@@ -223,8 +232,8 @@ During the test, you can dynamically adjust the number of huge pages on each NUM
     |--|--|
     |hugepages|Adds support for huge-page memory.|
     |hugepage-ondemand|Enables the huge-page pod option for dynamic huge-page allocation. If this option is not configured, it is disabled by default.|
-    |cputune|Binds the VM to cores.|
-    |numatune|Binds the VM to memory.|
+    |cputune|Performs core binding for the VM.|
+    |numatune|Performs memory binding for the VM.|
     |memballoon|(Optional) Configures the memory balloon device to enable guest page cache reclamation.|
 
     ```xml
@@ -260,19 +269,19 @@ Note: The reclamation tag is a user-defined metadata tag. The example provided i
 
 - **Enabling memory reclamation** (recommended):
 
-    ```xml
-    <metadata>
-      <reclaim xmlns="http://reclaim.io"/>
-    </metadata>
-    ```
+  ```xml
+  <metadata>
+    <reclaim xmlns="http://reclaim.io"/>
+  </metadata>
+  ```
 
 - **Disabling memory reclamation**:
 
-    ```xml
-    <metadata>
-      <no_reclaim xmlns="http://reclaim.io"/>
-    </metadata>
-    ```
+  ```xml
+  <metadata>
+    <no_reclaim xmlns="http://reclaim.io"/>
+  </metadata>
+  ```
 
 ### Starting the memlink Tool
 
@@ -381,7 +390,7 @@ watch -n 1 "cat /sys/class/uacce/hisi_zip-*/available_instances"
 
 ### Single-VM Overcommitment Test
 
-This test is used only for reliability testing. The following uses a VM with 8 vCPUs and 32 GB as an example. The number of huge pages is set to 12288 (24 GB). (If the VM uses huge-page applications such as DPDK and SPDK, reserve huge pages for the applications when configuring the number of huge pages. Currently, the memory allocation for DPDK and SPDK applications is not controlled, and huge pages may be directly allocated across NUMA nodes.)
+This test is used only for reliability testing. The following uses a VM with 8 vCPUs and 32 GB memory as an example. The number of huge pages is set to 12288 (24 GB). (If the VM uses huge-page applications such as DPDK and SPDK, reserve huge pages for the applications when configuring the number of huge pages. Currently, the memory allocation for DPDK and SPDK applications is not controlled, and huge pages may be directly allocated across NUMA nodes.)
 
 1. Set the number of huge pages to 12288 (24 GB).
 
@@ -427,19 +436,19 @@ This test is used only for reliability testing. The following uses a VM with 8 v
 
 6. Record the stress test result. Compared with scenarios without memory overcommitment, the stress test performance decreases by less than 15% when the number of remaining huge pages is greater than 10% of the total huge pages.
 
-7. Check whether the huge-page memory swap is triggered when the number of remaining huge pages is less than 20% of the total huge pages. You can use either of the following methods. In addition, pay attention to the logs of the reclaim tool.
+7. Check whether the huge-page memory swap is triggered when the number of remaining huge pages is less than 20% of the total huge pages. You can use either of the following methods. In addition, pay attention to the logs of the huge-page memory management tool.
 
     ```bash
     watch -n 1 "swapon --show"
     ```
 
-    ![image.png](https://raw.gitcode.com/user-images/assets/9882662/85fa1eec-1006-4881-a39b-de41e2a60bdc/image.png 'image.png')
+    ![Example output of the swapon --show command: ZRAM swap partition enabled, with its capacity, used space, and priority (100) displayed](https://raw.gitcode.com/user-images/assets/9882662/85fa1eec-1006-4881-a39b-de41e2a60bdc/image.png 'image.png')
 
     ```bash
     watch -n 1 "cat /proc/meminfo | grep Huge"
     ```
 
-    ![image.png](https://raw.gitcode.com/user-images/assets/9882662/a73c2a2c-7844-4fe0-a0c3-87e71fd0a768/image.png 'image.png')
+    ![Example output of the cat /proc/meminfo | grep Huge command: the total number of huge pages and the number of free pages (free pages decrease as swap proceeds)](https://raw.gitcode.com/user-images/assets/9882662/a73c2a2c-7844-4fe0-a0c3-87e71fd0a768/image.png 'image.png')
 
 8. After the memory usage of the VM exceeds 24 GB and the number of remaining huge pages on the physical machine decreases to 0, check whether the VM runs properly. If it runs properly, continue the stress test and check whether the memory usage of the VM keeps increasing. In this case, the VM performance is not guaranteed.
 
