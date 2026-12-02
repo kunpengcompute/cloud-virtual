@@ -23,10 +23,10 @@ ARM架构的qspinlock在guest虚拟机内部自旋等待时，依赖WFE（Wait F
 | 项目 | 版本或说明 | 获取地址 |
 |--|--|--|
 | OS | openEuler 24.03 LTS SP4 | [openEuler-24.03-LTS-SP4.iso](https://www.openeuler.openatom.cn/zh/download/#openEuler%2024.03%20LTS%20SP4) |
-| host kernel | 6.6.0-180.0.0.159 及以上  |[日构建内核](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/openeuler-2026-11-09-02-08-51/OS/aarch64/Packages/) |
-| guest kernel | 6.6.0-180.0.0.159 及以上  |[日构建内核](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/openeuler-2026-11-09-02-08-51/OS/aarch64/Packages/) |
-| libvirt | 9.10.0-49及以上（yum源） | [日构建libvirt](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/openeuler-2026-11-09-02-08-51/OS/aarch64/Packages/libvirt-9.10.0-50.oe2403sp5.aarch64.rpm)|
-| qemu | 8.2.0-96及以上（yum源） | [日构建qemu](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/openeuler-2026-11-09-02-08-51/OS/aarch64/Packages/qemu-8.2.0-97.oe2403sp5.aarch64.rpm)|
+| host kernel | 6.6.0-180.0.0.159 及以上  |[日构建内核](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/rc6_openeuler-2026-11-27-10-08-12/everything/aarch64/Packages/kernel-6.6.0-185.0.0.167.20261126.2a80c778b568.oe2403sp5.aarch64.rpm) |
+| guest kernel | 6.6.0-180.0.0.159 及以上  |[日构建内核](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/rc6_openeuler-2026-11-27-10-08-12/everything/aarch64/Packages/kernel-6.6.0-185.0.0.167.20261126.2a80c778b568.oe2403sp5.aarch64.rpm) |
+| libvirt | 9.10.0-49及以上（yum源） | [日构建libvirt](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/rc6_openeuler-2026-11-27-10-08-12/everything/aarch64/Packages/libvirt-9.10.0-52.oe2403sp5.aarch64.rpm)|
+| qemu | 8.2.0-96及以上（yum源） | [日构建qemu](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/rc6_openeuler-2026-11-27-10-08-12/everything/aarch64/Packages/qemu-8.2.0-99.oe2403sp5.aarch64.rpm)|
 
 ## 软件约束
 

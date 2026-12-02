@@ -80,7 +80,7 @@
 1. 启动虚拟机，其中\<vm_name>表示在虚拟机xml文件中定义的虚拟机实际的名称。
 
     ```bash
-    virsh create <vm_name>
+    virsh create <vm_name>.xml
     ```
 
 2. 获取虚拟机对应的QEMU进程号。
