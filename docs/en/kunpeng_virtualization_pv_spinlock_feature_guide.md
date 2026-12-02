@@ -25,10 +25,10 @@ Before enabling this feature, ensure that the hardware and software environments
 | Item | Version or Description | How to Obtain |
 |--|--|--|
 | OS | openEuler 24.03 LTS SP4 | [openEuler-24.03-LTS-SP4.iso](https://www.openeuler.openatom.cn/en/download/#openEuler%2024.03%20LTS%20SP4) |
-| Host kernel | 6.6.0-180.0.0.159 or later | [Daily build kernel](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/openeuler-2026-11-09-02-08-51/OS/aarch64/Packages/) |
-| Guest kernel | 6.6.0-180.0.0.159 or later | [Daily build kernel](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/openeuler-2026-11-09-02-08-51/OS/aarch64/Packages/) |
-| libvirt | 9.10.0-49 or later (Yum repository) | [Daily build libvirt](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/openeuler-2026-11-09-02-08-51/OS/aarch64/Packages/libvirt-9.10.0-50.oe2403sp5.aarch64.rpm) |
-| QEMU | 8.2.0-96 or later (Yum repository) | [Daily build QEMU](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/openeuler-2026-11-09-02-08-51/OS/aarch64/Packages/qemu-8.2.0-97.oe2403sp5.aarch64.rpm) |
+| Host kernel | 6.6.0-180.0.0.159 or later | [Daily build kernel](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/rc6_openeuler-2026-11-27-10-08-12/everything/aarch64/Packages/kernel-6.6.0-185.0.0.167.20261126.2a80c778b568.oe2403sp5.aarch64.rpm) |
+| Guest kernel | 6.6.0-180.0.0.159 or later | [Daily build kernel](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/rc6_openeuler-2026-11-27-10-08-12/everything/aarch64/Packages/kernel-6.6.0-185.0.0.167.20261126.2a80c778b568.oe2403sp5.aarch64.rpm) |
+| libvirt | 9.10.0-49 or later (Yum repository) | [Daily build libvirt](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/rc6_openeuler-2026-11-27-10-08-12/everything/aarch64/Packages/libvirt-9.10.0-52.oe2403sp5.aarch64.rpm) |
+| QEMU | 8.2.0-96 or later (Yum repository) | [Daily build QEMU](http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/rc6_openeuler-2026-11-27-10-08-12/everything/aarch64/Packages/qemu-8.2.0-99.oe2403sp5.aarch64.rpm) |
 
 ## Software Constraints
 
