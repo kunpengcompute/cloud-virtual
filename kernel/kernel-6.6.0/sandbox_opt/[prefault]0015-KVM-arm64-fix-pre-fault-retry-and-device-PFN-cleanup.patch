@@ -1,0 +1,87 @@
+From 0df0d8f2ba605110e0e1c4e0636ffb64feb19c80 Mon Sep 17 00:00:00 2001
+From: Yanan Wang <wangyanan55@huawei.com>
+Date: Thu, 26 Nov 2026 10:03:08 +0800
+Subject: [PATCH 15/20] KVM: arm64: fix pre-fault retry and device PFN cleanup
+
+Return EAGAIN when an MMU notifier invalidates the pinned PFN so a pre-fault
+request can retry instead of consuming an unset mapping result.
+
+Release the pinned PFN before rejecting an executable device mapping.
+
+Cloud Virtual adaptation of 00d878fc484b8f09982b7b288937e5504470ce40:
+Exclude both CCA and virtCCA from capability reporting and pre-fault.
+Balance the PFN reference on the protected-device rejection path too.
+
+Autonomously-by: Codex:GPT-6
+---
+ arch/arm64/kvm/arm.c |  2 +-
+ arch/arm64/kvm/mmu.c | 15 ++++++++++-----
+ 2 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
+index f5f1f1d..29b890b 100644
+--- a/arch/arm64/kvm/arm.c
++++ b/arch/arm64/kvm/arm.c
+@@ -615,7 +615,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 		r = !kvm_is_realm(kvm);
+ 		break;
+ 	case KVM_CAP_PRE_FAULT_MEMORY:
+-		r = 1;
++		r = !is_protected_kvm_enabled() && !kvm_is_realm(kvm);
+ 		break;
+ 	case KVM_CAP_SET_GUEST_DEBUG2:
+ 		return KVM_GUESTDBG_VALID_MASK;
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index 496da90..37f812d 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1703,8 +1703,10 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 		writable = false;
+ 	}
+ 
+-	if (exec_fault && device)
++	if (exec_fault && device) {
++		kvm_release_pfn_clean(pfn);
+ 		return -ENOEXEC;
++	}
+ 
+ #ifndef CONFIG_HISI_CCADA_HOST
+ 	/*
+@@ -1714,14 +1716,18 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	 * Here we should handle protected addresses fault expect protected devices.
+ 	 */
+ 	if (device && _vcpu_is_rec(vcpu) &&
+-	    kvm_gpa_from_fault(kvm, fault_ipa) == fault_ipa)
++	    kvm_gpa_from_fault(kvm, fault_ipa) == fault_ipa) {
++		kvm_release_pfn_clean(pfn);
+ 		return -EINVAL;
++	}
+ #endif
+ 
+ 	read_lock(&kvm->mmu_lock);
+ 	pgt = mmu->pgt;
+-	if (mmu_invalidate_retry(kvm, mmu_seq))
++	if (mmu_invalidate_retry(kvm, mmu_seq)) {
++		ret = -EAGAIN;
+ 		goto out_unlock;
++	}
+ 
+ 	/*
+ 	 * If we are not forced to use page mapping, check if we are
+@@ -1803,7 +1809,6 @@ out_unlock:
+ 	read_unlock(&kvm->mmu_lock);
+ 	kvm_release_pfn_clean(pfn);
+ 
+-
+ 	if (ret == -EAGAIN)
+ 		return fault_result ? ret : 0;
+ 
+@@ -2617,7 +2622,7 @@ pre_fault_bytes_consumed(gpa_t gpa, unsigned long granule_size,
+ 
+ int kvm_arch_pre_fault_allowed(struct kvm_vcpu *vcpu)
+ {
+-	if (is_protected_kvm_enabled() || _kvm_is_realm(vcpu->kvm))
++	if (is_protected_kvm_enabled() || kvm_is_realm(vcpu->kvm))
+ 		return -EOPNOTSUPP;
+ 	if (!kvm_vcpu_initialized(vcpu))
+ 		return -ENOEXEC;

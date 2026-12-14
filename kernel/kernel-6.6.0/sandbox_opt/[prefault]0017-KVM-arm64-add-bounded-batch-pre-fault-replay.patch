@@ -1,0 +1,186 @@
+From 2b3207c3f4639d07b4b6b186d79303048f374e24 Mon Sep 17 00:00:00 2001
+From: Yanan Wang <wangyanan55@huawei.com>
+Date: Thu, 26 Nov 2026 10:03:08 +0800
+Subject: [PATCH 17/20] KVM: arm64: add bounded batch pre-fault replay
+
+Accept ordered, nonoverlapping access runs in one vCPU ioctl and reuse the
+normal stage-2 walk and fault path under one vCPU/SRCU context.
+
+Validate all runs before mapping and report applied pages, skipped pages and
+the first per-page error. Reserve the batch flags field and require zero; no
+first-replay shortcut is defined.
+
+Cloud Virtual adaptation of 1443154fdabcf407f5d704f0453e4785efbd9ef7:
+Compare signed byte counts against a signed page size so a negative
+errno skips one page and cannot wrap the applied counter.
+
+Autonomously-by: Codex:GPT-6
+---
+ arch/arm64/include/asm/kvm_mmu.h |  2 +
+ arch/arm64/kvm/arm.c             |  2 +
+ arch/arm64/kvm/mmu.c             | 98 ++++++++++++++++++++++++++++++++
+ include/uapi/linux/kvm.h         | 20 +++++++
+ 4 files changed, 122 insertions(+)
+
+diff --git a/arch/arm64/include/asm/kvm_mmu.h b/arch/arm64/include/asm/kvm_mmu.h
+index 82cff05..4ce2bab 100644
+--- a/arch/arm64/include/asm/kvm_mmu.h
++++ b/arch/arm64/include/asm/kvm_mmu.h
+@@ -332,5 +332,7 @@ static inline struct kvm *kvm_s2_mmu_to_kvm(struct kvm_s2_mmu *mmu)
+ {
+ 	return container_of(mmu->arch, struct kvm, arch);
+ }
++
++long kvm_arm_prefault_batch(struct kvm_vcpu *vcpu, void __user *argp);
+ #endif /* __ASSEMBLY__ */
+ #endif /* __ARM64_KVM_MMU_H__ */
+diff --git a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
+index 29b890b..2e7d6db 100644
+--- a/arch/arm64/kvm/arm.c
++++ b/arch/arm64/kvm/arm.c
+@@ -2464,6 +2464,8 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
+ 	long r;
+ 
+ 	switch (ioctl) {
++	case KVM_ARM_VCPU_PREFAULT_BATCH:
++		return kvm_arm_prefault_batch(vcpu, argp);
+ 	case KVM_ARM_VCPU_INIT: {
+ 		struct kvm_vcpu_init init;
+ 
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index fac3f11..9ad552e 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -2730,3 +2730,101 @@ long kvm_arch_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+ 
+ 	return __kvm_arch_vcpu_pre_fault_memory(vcpu, range);
+ }
++
++#define KVM_PREFAULT_MAX_PAGES	(1U << 21)
++#define KVM_PREFAULT_MAX_RUNS	(1U << 16)
++
++static bool prefault_extent_valid(struct kvm *kvm, u64 gpa, u32 pages)
++{
++	u64 size = (u64)pages << PAGE_SHIFT;
++	u64 limit = kvm_phys_size(kvm);
++
++	return PAGE_ALIGNED(gpa) && pages && pages <= KVM_PREFAULT_MAX_PAGES &&
++	       gpa < limit && size <= limit - gpa;
++}
++
++long kvm_arm_prefault_batch(struct kvm_vcpu *vcpu, void __user *argp)
++{
++	struct kvm_arm_prefault_batch req;
++	struct kvm_arm_prefault_run *runs;
++	u64 total = 0, end = 0;
++	int ret, idx;
++	u32 i, p;
++
++	ret = kvm_arch_pre_fault_allowed(vcpu);
++	if (ret)
++		return ret;
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++	if (!req.nr_runs || req.nr_runs > KVM_PREFAULT_MAX_RUNS ||
++	    req.flags)
++		return -EINVAL;
++
++	runs = vmemdup_user(u64_to_user_ptr(req.runs),
++			   array_size(req.nr_runs, sizeof(*runs)));
++	if (IS_ERR(runs))
++		return PTR_ERR(runs);
++
++	ret = -EINVAL;
++	for (i = 0; i < req.nr_runs; i++) {
++		const struct kvm_arm_prefault_run *run = &runs[i];
++		u16 access = run->access;
++
++		total += run->pages;
++		if (run->reserved || run->page_shift != PAGE_SHIFT ||
++		    !access || (access & ~KVM_ARM_PRE_FAULT_ACCESS_MASK) ||
++		    !prefault_extent_valid(vcpu->kvm, run->gpa, run->pages) ||
++		    run->gpa < end || total > KVM_PREFAULT_MAX_PAGES)
++			goto free_runs;
++		end = run->gpa + ((u64)run->pages << PAGE_SHIFT);
++	}
++
++	req.applied = 0;
++	req.skipped = 0;
++	req.first_error = 0;
++	ret = 0;
++
++	vcpu_load(vcpu);
++	idx = srcu_read_lock(&vcpu->kvm->srcu);
++	for (i = 0; i < req.nr_runs; i++) {
++		const struct kvm_arm_prefault_run *run = &runs[i];
++
++		for (p = 0; p < run->pages; ) {
++			struct kvm_pre_fault_memory range = {
++				.gpa = run->gpa + ((u64)p << PAGE_SHIFT),
++				.size = (u64)(run->pages - p) << PAGE_SHIFT,
++				.flags = run->access,
++			};
++			long n;
++
++			if (signal_pending(current)) {
++				ret = -EINTR;
++				goto put_vcpu;
++			}
++
++			n = __kvm_arch_vcpu_pre_fault_memory(vcpu, &range);
++			if (n >= (long)PAGE_SIZE) {
++				u32 applied = n >> PAGE_SHIFT;
++
++				req.applied += applied;
++				p += applied;
++			} else {
++				req.skipped++;
++				if (!req.first_error)
++					req.first_error = n < 0 ? n : -EIO;
++				p++;
++			}
++			if (!((req.applied + req.skipped) & 63))
++				cond_resched();
++		}
++	}
++put_vcpu:
++	srcu_read_unlock(&vcpu->kvm->srcu, idx);
++	vcpu_put(vcpu);
++
++	if (copy_to_user(argp, &req, sizeof(req)))
++		ret = -EFAULT;
++free_runs:
++	kvfree(runs);
++	return ret;
++}
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 3da917d..2497255 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -2367,6 +2367,26 @@ struct kvm_pre_fault_memory {
+ 					 KVM_ARM_PRE_FAULT_EXEC | \
+ 					 KVM_ARM_PRE_FAULT_READ)
+ 
++/* A run of adjacent base pages with the same requested access. */
++struct kvm_arm_prefault_run {
++	__u64 gpa;
++	__u32 pages;
++	__u16 access;
++	__u8 page_shift;
++	__u8 reserved;
++};
++
++/* One vCPU ioctl, with per-page misses reported without dropping other runs. */
++struct kvm_arm_prefault_batch {
++	__u64 runs;
++	__u32 nr_runs;
++	__u32 applied;
++	__u32 skipped;
++	__s32 first_error;
++	__u64 flags; /* Reserved, must be zero. */
++};
++#define KVM_ARM_VCPU_PREFAULT_BATCH _IOWR(KVMIO, 0xda, struct kvm_arm_prefault_batch)
++
+ struct kvm_arm_get_vdomain {
+ 	__u8 max_vdomains;
+ };

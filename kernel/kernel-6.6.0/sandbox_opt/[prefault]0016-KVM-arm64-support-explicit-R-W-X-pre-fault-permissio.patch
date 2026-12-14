@@ -1,0 +1,346 @@
+From ce547afd47b2b0abf471f2c453c417a537a7e54a Mon Sep 17 00:00:00 2001
+From: Yanan Wang <wangyanan55@huawei.com>
+Date: Thu, 26 Nov 2026 10:03:08 +0800
+Subject: [PATCH 16/20] KVM: arm64: support explicit R/W/X pre-fault
+ permissions
+
+Add ARM64 access bits to the range ioctl while keeping zero flags compatible
+with the original generic behavior.
+
+Resolve writable host PFNs for write access and preserve read-only snapshot
+sharing. Rebuild conflicting stage-2 mappings for CoW and permission
+upgrades, and do not grant execute access implicitly for explicit requests.
+
+Cloud Virtual adaptation of f950c393a691ac02a5be55df04b9c3291add0471:
+Check all 64 flag bits, ARM64 range padding and IPA bounds. Reject
+read-only slot writes and device hits before replacing a mapping.
+Recheck permission conflicts under the write lock and keep hardware
+dirty-bit management off explicit read-only mappings.
+
+Autonomously-by: Codex:GPT-6
+---
+ arch/arm64/kvm/mmu.c     | 128 ++++++++++++++++++++++++++++-----------
+ include/uapi/linux/kvm.h |   8 +++
+ virt/kvm/kvm_main.c      |   4 +-
+ 3 files changed, 105 insertions(+), 35 deletions(-)
+
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index 37f812d..fac3f11 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1524,6 +1524,8 @@ struct kvm_s2_fault_desc {
+ 	unsigned long		hva;
+ 	unsigned long		esr;
+ 	struct kvm_s2_mmu	*mmu;
++	u64			access;
++	bool			explicit_access;
+ };
+ 
+ struct kvm_s2_fault_result {
+@@ -1546,7 +1548,8 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	unsigned long esr = s2fd->esr;
+ 	struct kvm_s2_mmu *mmu = s2fd->mmu;
+ 	int ret = 0;
+-	bool write_fault, writable, force_pte = false;
++	bool write_fault, writable = false;
++	bool force_pte = s2fd->explicit_access;
+ 	bool exec_fault, mte_allowed;
+ 	bool device = false, vfio_allow_any_uc = false;
+ 	unsigned long mmu_seq;
+@@ -1563,7 +1566,9 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	struct kvm_pgtable *pgt;
+ 
+ 	fault_granule = 1UL << ARM64_HW_PGTABLE_LEVEL_SHIFT(fault_level);
+-	write_fault = esr_abt_is_write_fault(esr);
++	write_fault = s2fd->explicit_access ?
++		(s2fd->access & KVM_ARM_PRE_FAULT_WRITE) :
++		esr_abt_is_write_fault(esr);
+ 
+ 	/*
+ 	 * Realms cannot map protected pages read-only
+@@ -1574,8 +1579,10 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	if (vcpu_is_tec(vcpu))
+ 		prot = KVM_PGTABLE_PROT_R | KVM_PGTABLE_PROT_W;
+ 
+-	exec_fault = esr_abt_is_exec_fault(esr);
+-	VM_BUG_ON(write_fault && exec_fault);
++	exec_fault = s2fd->explicit_access ?
++		(s2fd->access & KVM_ARM_PRE_FAULT_EXEC) :
++		esr_abt_is_exec_fault(esr);
++	VM_BUG_ON(!s2fd->explicit_access && write_fault && exec_fault);
+ 	vcpu->stat.mabt_exit_stat++;
+ 
+ 	if (fault_status == ESR_ELx_FSC_PERM && !write_fault && !exec_fault) {
+@@ -1613,7 +1620,7 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	 * logging_active is guaranteed to never be true for VM_PFNMAP
+ 	 * memslots.
+ 	 */
+-	if (logging_active) {
++	if (logging_active || force_pte) {
+ 		force_pte = true;
+ 		vma_shift = PAGE_SHIFT;
+ 	} else if (_vcpu_is_rec(vcpu)) {
+@@ -1672,7 +1679,9 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	mmap_read_unlock(current->mm);
+ 
+ 	pfn = __gfn_to_pfn_memslot(memslot, gfn, false, false, NULL,
+-				   write_fault, &writable, NULL);
++				   write_fault,
++				   s2fd->explicit_access && !write_fault ?
++				   NULL : &writable, NULL);
+ 	if (pfn == KVM_PFN_ERR_HWPOISON) {
+ 		/* If a result is specified, let the caller handle this. */
+ 		if (fault_result)
+@@ -1703,9 +1712,10 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 		writable = false;
+ 	}
+ 
+-	if (exec_fault && device) {
++	if ((s2fd->explicit_access && (device || (write_fault && !writable))) ||
++	    (exec_fault && device)) {
+ 		kvm_release_pfn_clean(pfn);
+-		return -ENOEXEC;
++		return device ? -ENOEXEC : -EACCES;
+ 	}
+ 
+ #ifndef CONFIG_HISI_CCADA_HOST
+@@ -1762,7 +1772,8 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 		prot |= KVM_PGTABLE_PROT_W;
+ 
+ #ifdef CONFIG_ARM64_HDBSS
+-	if (kvm->enable_hdbss && logging_active)
++	if (kvm->enable_hdbss && logging_active &&
++	    (!s2fd->explicit_access || write_fault))
+ 		prot |= KVM_PGTABLE_PROT_DBM;
+ #endif
+ 
+@@ -1774,7 +1785,8 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 			prot |= KVM_PGTABLE_PROT_NORMAL_NC;
+ 		else
+ 			prot |= KVM_PGTABLE_PROT_DEVICE;
+-	} else if (cpus_have_final_cap(ARM64_HAS_CACHE_DIC)) {
++	} else if (!s2fd->explicit_access &&
++		   cpus_have_final_cap(ARM64_HAS_CACHE_DIC)) {
+ 		prot |= KVM_PGTABLE_PROT_X;
+ 	}
+ 
+@@ -1798,7 +1810,6 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ #ifdef CONFIG_HISI_VIRTCCA_CODA
+ 	ret = kvm_cvm_map_ipa(kvm, fault_ipa, pfn, vma_pagesize, prot, ret);
+ #endif
+-
+ 	/* Mark the page dirty only if the fault is handled successfully */
+ 	if (writable && !ret) {
+ 		kvm_set_pfn_dirty(pfn);
+@@ -1991,6 +2002,7 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 		.hva		= hva,
+ 		.esr		= esr,
+ 		.mmu		= mmu,
++
+ 	};
+ 
+ 	ret = user_mem_abort(&s2fd, fault_status, NULL);
+@@ -2536,28 +2548,44 @@ int kvm_mmu_mark_touched_log(struct kvm *kvm)
+  * Try to walk to the specified GPA in canonical mmu - if unmapped returns 0, if
+  * mapped returns the granule size, otherwise returns an error.
+  */
+-static long kvm_walk_s2(struct kvm_pgtable *pgt, gpa_t gpa, u32 *level)
++static long kvm_walk_s2(struct kvm_s2_mmu *mmu, gpa_t gpa, u32 *level,
++			u64 access)
+ {
+-	struct kvm *kvm = kvm_s2_mmu_to_kvm(pgt->mmu);
++	enum kvm_pgtable_prot prot;
+ 	kvm_pte_t pte;
+-	long ret;
++	int ret;
+ 
+-	read_lock(&kvm->mmu_lock);
+-	ret = kvm_pgtable_get_leaf(pgt, gpa, &pte, level,
++	lockdep_assert_held(&kvm_s2_mmu_to_kvm(mmu)->mmu_lock);
++	if (!mmu->pgt)
++		return -EFAULT;
++	ret = kvm_pgtable_get_leaf(mmu->pgt, gpa, &pte, level,
+ 				   KVM_PGTABLE_WALK_SHARED);
+-	read_unlock(&kvm->mmu_lock);
+ 	if (ret)
+ 		return ret;
+-	/* Unpopulated, must fault. */
+ 	if (!kvm_pte_valid(pte))
+ 		return 0;
++	if (!access)
++		return kvm_granule_size(*level);
++	if (kvm_is_device_pfn(kvm_pte_to_pfn(pte)))
++		return -ENOEXEC;
++
++	prot = kvm_pgtable_stage2_pte_prot(pte);
++	if (!(prot & KVM_PGTABLE_PROT_R) ||
++	    ((access & KVM_ARM_PRE_FAULT_WRITE) && !(prot & KVM_PGTABLE_PROT_W)) ||
++	    ((access & KVM_ARM_PRE_FAULT_EXEC) && !(prot & KVM_PGTABLE_PROT_X)))
++		return -EACCES;
+ 	return kvm_granule_size(*level);
+ }
+ 
+-/* Synthesised data abort at specified page table level. */
+-#define PRE_FAULT_ESR(level)				\
+-	 ((ESR_ELx_EC_DABT_LOW << ESR_ELx_EC_SHIFT) |	\
+-	  ESR_ELx_IL | ESR_ELx_FSC_FAULT_L(level))
++static unsigned long pre_fault_esr(u32 level, u64 access)
++{
++	unsigned long ec = (access & KVM_ARM_PRE_FAULT_EXEC) ?
++			   ESR_ELx_EC_IABT_LOW : ESR_ELx_EC_DABT_LOW;
++
++	return (ec << ESR_ELx_EC_SHIFT) | ESR_ELx_IL |
++	       ESR_ELx_FSC_FAULT_L(level) |
++	       ((access & KVM_ARM_PRE_FAULT_WRITE) ? ESR_ELx_WNR : 0);
++}
+ 
+ /* Retrieve either a read-only or a read/write hva. */
+ static hva_t gfn_to_hva_memslot_read(struct kvm_memory_slot *slot, gfn_t gfn)
+@@ -2566,12 +2594,15 @@ static hva_t gfn_to_hva_memslot_read(struct kvm_memory_slot *slot, gfn_t gfn)
+ }
+ 
+ static long __pre_fault_s2(struct kvm_s2_mmu *mmu, struct kvm_vcpu *vcpu,
+-			   gpa_t gpa, struct kvm_memory_slot *memslot, u32 level)
++			   gpa_t gpa, struct kvm_memory_slot *memslot, u32 level,
++			   u64 access)
+ {
+ 	const gfn_t gfn = gpa_to_gfn(gpa);
+-	const hva_t hva = gfn_to_hva_memslot_read(memslot, gfn);
++	const hva_t hva = access & KVM_ARM_PRE_FAULT_WRITE ?
++			  gfn_to_hva_memslot(memslot, gfn) :
++			  gfn_to_hva_memslot_read(memslot, gfn);
+ 	struct kvm_s2_fault_result result = {};
+-	unsigned long esr = PRE_FAULT_ESR(level);
++	unsigned long esr = pre_fault_esr(level, access);
+ 	long ret;
+ 
+ 	if (kvm_is_error_hva(hva))
+@@ -2584,6 +2615,8 @@ static long __pre_fault_s2(struct kvm_s2_mmu *mmu, struct kvm_vcpu *vcpu,
+ 		.hva		= hva,
+ 		.esr		= esr,
+ 		.mmu		= mmu,
++		.access = access,
++		.explicit_access = access != 0,
+ 	};
+ 
+ 	ret = user_mem_abort(&s2fd, ESR_ELx_FSC_FAULT, &result);
+@@ -2593,17 +2626,32 @@ static long __pre_fault_s2(struct kvm_s2_mmu *mmu, struct kvm_vcpu *vcpu,
+ }
+ 
+ static long pre_fault_s2(struct kvm_s2_mmu *mmu, struct kvm_vcpu *vcpu,
+-			 gpa_t gpa, struct kvm_memory_slot *memslot)
++			 gpa_t gpa, struct kvm_memory_slot *memslot, u64 access)
+ {
++	struct kvm *kvm = vcpu->kvm;
+ 	u32 level;
+ 	long ret;
+ 
+-	/* Try a walk first. */
+-	ret = kvm_walk_s2(mmu->pgt, gpa, &level);
++	if ((access & KVM_ARM_PRE_FAULT_WRITE) && (memslot->flags & KVM_MEM_READONLY))
++		return -EACCES;
++
++	read_lock(&kvm->mmu_lock);
++	ret = kvm_walk_s2(mmu, gpa, &level, access);
++	read_unlock(&kvm->mmu_lock);
++	if (ret == -EACCES) {
++		/* Another fault may have upgraded the PTE while we dropped the lock. */
++		write_lock(&kvm->mmu_lock);
++		ret = kvm_walk_s2(mmu, gpa, &level, access);
++		if (ret == -EACCES) {
++			unmap_stage2_range(mmu, gpa, PAGE_SIZE, false);
++			ret = 0;
++		}
++		write_unlock(&kvm->mmu_lock);
++	}
+ 	if (ret)
+ 		return ret;
+ 	/* OK, have to fault page in. */
+-	return __pre_fault_s2(mmu, vcpu, gpa, memslot, level);
++	return __pre_fault_s2(mmu, vcpu, gpa, memslot, level, access);
+ }
+ 
+ static unsigned long
+@@ -2631,7 +2679,7 @@ int kvm_arch_pre_fault_allowed(struct kvm_vcpu *vcpu)
+ }
+ 
+ /**
+- * kvm_arch_vcpu_pre_fault_memory - pre-fault stage-2 page tables for the
++ * __kvm_arch_vcpu_pre_fault_memory - pre-fault stage-2 page tables for the
+  * specified GPA.
+  * @vcpu:	The VCPU pointer
+  * @range:	{gpa, size, flags} tuple
+@@ -2640,12 +2688,12 @@ int kvm_arch_pre_fault_allowed(struct kvm_vcpu *vcpu)
+  * racey. The ranges faulted in are canonical, nested page tables are ignored.
+  *
+  * @range->gpa specifies the GPA to pre-fault, @range->size specifies how many
+- * bytes remain to be pre-faulted and @range->flags is reserved and must be 0.
++ * bytes remain to be pre-faulted. Nonzero flags request explicit ARM64 access.
+  *
+  * Returns: the number of bytes the pre-fault consumed, or an error.
+  */
+-long kvm_arch_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+-				    struct kvm_pre_fault_memory *range)
++static long __kvm_arch_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
++					    struct kvm_pre_fault_memory *range)
+ {
+ 	struct kvm *kvm = vcpu->kvm;
+ 	const u64 bytes_remaining = range->size;
+@@ -2663,10 +2711,22 @@ long kvm_arch_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+ 		return -EAGAIN;
+ 
+ 	do {
+-		ret = pre_fault_s2(mmu, vcpu, gpa, memslot);
++		ret = pre_fault_s2(mmu, vcpu, gpa, memslot, range->flags);
+ 	} while (ret == -EAGAIN && num_retries++ < MAX_PRE_FAULT_RETRIES);
+ 
+ 	if (IS_ERR_VALUE(ret))
+ 		return ret;
+ 	return pre_fault_bytes_consumed(gpa, ret, bytes_remaining);
+ }
++
++long kvm_arch_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
++				    struct kvm_pre_fault_memory *range)
++{
++	u64 limit = kvm_phys_size(vcpu->kvm);
++
++	if (range->gpa >= limit || range->size > limit - range->gpa ||
++	    memchr_inv(range->padding, 0, sizeof(range->padding)))
++		return -EINVAL;
++
++	return __kvm_arch_vcpu_pre_fault_memory(vcpu, range);
++}
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 7d1a033..3da917d 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -2359,6 +2359,14 @@ struct kvm_pre_fault_memory {
+ 	__u64 padding[5];
+ };
+ 
++/* ARM64 extensions for explicit access. Zero retains the generic semantics. */
++#define KVM_ARM_PRE_FAULT_WRITE	(1U << 0)
++#define KVM_ARM_PRE_FAULT_EXEC	(1U << 1)
++#define KVM_ARM_PRE_FAULT_READ	(1U << 2)
++#define KVM_ARM_PRE_FAULT_ACCESS_MASK	(KVM_ARM_PRE_FAULT_WRITE | \
++					 KVM_ARM_PRE_FAULT_EXEC | \
++					 KVM_ARM_PRE_FAULT_READ)
++
+ struct kvm_arm_get_vdomain {
+ 	__u8 max_vdomains;
+ };
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index d972e3f..78d7967 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -4609,7 +4609,9 @@ static int kvm_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+ 	long r;
+ 	u64 full_size;
+ 
+-	if (range->flags)
++	if (range->flags &&
++	    (!IS_ENABLED(CONFIG_ARM64) ||
++	     (range->flags & ~(u64)KVM_ARM_PRE_FAULT_ACCESS_MASK)))
+ 		return -EINVAL;
+ 
+ 	if (!PAGE_ALIGNED(range->gpa) ||

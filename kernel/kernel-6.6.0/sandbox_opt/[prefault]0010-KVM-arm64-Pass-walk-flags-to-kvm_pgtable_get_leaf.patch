@@ -1,0 +1,140 @@
+From a451c13556dd84869478ac9f8bebd888e35ba6d1 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Tue, 24 Nov 2026 16:00:25 +0800
+Subject: [PATCH 10/20] KVM: arm64: Pass walk flags to kvm_pgtable_get_leaf()
+
+mainline inclusion
+from mainline-v7.4-rc1
+commit ee26443f3dd70a961ad5e9384d5f41a8675213d1
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10374
+CVE: NA
+
+Reference: https://github.com/torvalds/linux/commit/ee26443f3dd70a961ad5e9384d5f41a8675213d1
+
+--------------------------------
+
+commit ee26443f3dd70a961ad5e9384d5f41a8675213d1 upstream
+
+Allow callers of kvm_pgtable_get_leaf() to specify the page-table walk
+flags, in preparation for performing walks under the MMU read lock.
+
+Reading a stage-2 leaf while only holding the read lock requires
+KVM_PGTABLE_WALK_SHARED: parallel faults (which also only hold the read
+lock) can unlink table pages and free them via RCU, so the walker must
+be inside an RCU read-side critical section, which the shared walk flag
+provides via kvm_pgtable_walk_begin().
+
+All existing callers either hold the write lock, walk with interrupts
+disabled, or run at hyp where shared walks are rejected; they keep the
+current behaviour by passing no flags.
+
+No functional change intended.
+
+[Backport note] Adapted for OLK-6.6:
+- OLK-6.6 declares the level output as u32 rather than s8; the
+  signature was adapted accordingly.
+- The caller set differs from upstream: mmu.c, hyp/nvhe/mem_protect.c
+  and the OLK-6.6-specific virtcca_cvm.c are updated with flags 0.
+  The upstream hyp/nvhe/mm.c and nested.c call sites do not exist in
+  this tree.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+[ljs: fixup new kvm_pgtable_get_leaf() invocation]
+Reviewed-by: Oliver Upton <oupton@kernel.org>
+Reviewed-by: Fuad Tabba <fuad.tabba@linux.dev>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Tested-by: Fuad Tabba <fuad.tabba@linux.dev>
+Link: https://patch.msgid.link/20260923-kvm-arm-prefault-v4-9-d4b0b4dfa8c3@kernel.org
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+Signed-off-by: Yanan Wang <wangyanan55@huawei.com>
+---
+ arch/arm64/include/asm/kvm_pgtable.h  | 5 ++++-
+ arch/arm64/kvm/hyp/nvhe/mem_protect.c | 2 +-
+ arch/arm64/kvm/hyp/pgtable.c          | 5 +++--
+ arch/arm64/kvm/mmu.c                  | 2 +-
+ arch/arm64/kvm/virtcca_cvm.c          | 2 +-
+ 5 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/include/asm/kvm_pgtable.h b/arch/arm64/include/asm/kvm_pgtable.h
+index a217155..9d8d351 100644
+--- a/arch/arm64/include/asm/kvm_pgtable.h
++++ b/arch/arm64/include/asm/kvm_pgtable.h
+@@ -727,6 +727,8 @@ int kvm_pgtable_walk(struct kvm_pgtable *pgt, u64 addr, u64 size,
+  * @addr:	Input address for the start of the walk.
+  * @ptep:	Pointer to storage for the retrieved PTE.
+  * @level:	Pointer to storage for the level of the retrieved PTE.
++ * @flags:	Flags to control the page-table walk
++ *		(see struct kvm_pgtable_visit_ctx).
+  *
+  * The offset of @addr within a page is ignored.
+  *
+@@ -737,7 +739,8 @@ int kvm_pgtable_walk(struct kvm_pgtable *pgt, u64 addr, u64 size,
+  * Return: 0 on success, negative error code on failure.
+  */
+ int kvm_pgtable_get_leaf(struct kvm_pgtable *pgt, u64 addr,
+-			 kvm_pte_t *ptep, u32 *level);
++			 kvm_pte_t *ptep, u32 *level,
++			 enum kvm_pgtable_walk_flags flags);
+ 
+ /**
+  * kvm_pgtable_stage2_pte_prot() - Retrieve the protection attributes of a
+diff --git a/arch/arm64/kvm/hyp/nvhe/mem_protect.c b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+index 9d70344..42396d8 100644
+--- a/arch/arm64/kvm/hyp/nvhe/mem_protect.c
++++ b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+@@ -447,7 +447,7 @@ static int host_stage2_adjust_range(u64 addr, struct kvm_mem_range *range)
+ 	int ret;
+ 
+ 	hyp_assert_lock_held(&host_mmu.lock);
+-	ret = kvm_pgtable_get_leaf(&host_mmu.pgt, addr, &pte, &level);
++	ret = kvm_pgtable_get_leaf(&host_mmu.pgt, addr, &pte, &level, 0);
+ 	if (ret)
+ 		return ret;
+ 
+diff --git a/arch/arm64/kvm/hyp/pgtable.c b/arch/arm64/kvm/hyp/pgtable.c
+index f43d36b..4ba1c92 100644
+--- a/arch/arm64/kvm/hyp/pgtable.c
++++ b/arch/arm64/kvm/hyp/pgtable.c
+@@ -359,12 +359,13 @@ static int leaf_walker(const struct kvm_pgtable_visit_ctx *ctx,
+ }
+ 
+ int kvm_pgtable_get_leaf(struct kvm_pgtable *pgt, u64 addr,
+-			 kvm_pte_t *ptep, u32 *level)
++			 kvm_pte_t *ptep, u32 *level,
++			 enum kvm_pgtable_walk_flags flags)
+ {
+ 	struct leaf_walk_data data;
+ 	struct kvm_pgtable_walker walker = {
+ 		.cb	= leaf_walker,
+-		.flags	= KVM_PGTABLE_WALK_LEAF,
++		.flags	= flags | KVM_PGTABLE_WALK_LEAF,
+ 		.arg	= &data,
+ 	};
+ 	int ret;
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index e6e8473..7108fdf 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -879,7 +879,7 @@ static int get_user_mapping_size(struct kvm *kvm, u64 addr)
+ 	 * IPI-ing threads).
+ 	 */
+ 	local_irq_save(flags);
+-	ret = kvm_pgtable_get_leaf(&pgt, addr, &pte, &level);
++	ret = kvm_pgtable_get_leaf(&pgt, addr, &pte, &level, 0);
+ 	local_irq_restore(flags);
+ 
+ 	if (ret)
+diff --git a/arch/arm64/kvm/virtcca_cvm.c b/arch/arm64/kvm/virtcca_cvm.c
+index 6c4ca93..9b19cdb 100644
+--- a/arch/arm64/kvm/virtcca_cvm.c
++++ b/arch/arm64/kvm/virtcca_cvm.c
+@@ -3522,7 +3522,7 @@ static int virtcca_mig_export_abort(struct kvm *kvm)
+ 		return 0;
+ 
+ 	while (target_ipa < cvm->swiotlb_end) {
+-		ret = kvm_pgtable_get_leaf(pgt, target_ipa, NULL, &level);
++		ret = kvm_pgtable_get_leaf(pgt, target_ipa, NULL, &level, 0);
+ 		if (ret) {
+ 			pr_err("%s: err=%llu\n", __func__, ret);
+ 			ret = -EIO;

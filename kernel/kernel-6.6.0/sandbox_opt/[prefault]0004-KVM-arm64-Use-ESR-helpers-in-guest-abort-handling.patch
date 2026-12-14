@@ -1,0 +1,183 @@
+From 74ff6ebce8e3c0bf253fcd4efa65ab97c21a6cfa Mon Sep 17 00:00:00 2001
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Sat, 21 Nov 2026 10:55:32 +0800
+Subject: [PATCH 04/20] KVM: arm64: Use ESR helpers in guest abort handling
+
+mainline inclusion
+from mainline-v7.4-rc1
+commit 18b94675b1fb22b5ce9b607f9de818d916b3da16
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10374
+CVE: NA
+
+Reference: https://github.com/torvalds/linux/commit/18b94675b1fb22b5ce9b607f9de818d916b3da16
+
+--------------------------------
+
+commit 18b94675b1fb22b5ce9b607f9de818d916b3da16 upstream
+
+Convert kvm_vcpu_* ESR wrappers in kvm_emulate.h and the stage-2 abort
+handling logic in mmu.c to use the newly introduced ESR helpers.
+
+kvm_is_write_fault() is split in two, with esr_abt_is_write_fault()
+handling the esr parts of the operation and kvm_is_write_fault() wrapping
+it.
+
+Introduce/modify kvm_s2_fault_is_{perm,exec,write}(),
+kvm_s2_perm_fault_granule() so the abort path reads the ESR from a single
+place.
+
+This is to allow a later change to permit stage 2 pre-faulting via a
+synthetic ESR value.
+
+Remove now-unused kvm_vcpu_dabt_is_cm(), kvm_vcpu_trap_is_exec_fault() and
+kvm_vcpu_trap_get_perm_fault_granule().
+
+No functional change intended.
+
+[Backport note] Adapted for OLK-6.6:
+- OLK-6.6 does not have gmem_abort() or the s2fd helper functions, so
+  the s2fd-specific hunks (kvm_s2_fault_is_*, kvm_s2_perm_fault_granule)
+  are omitted. Only the ESR-helper
+  conversion of the existing abort path is applied.
+- kvm_vcpu_dabt_is_cm() is kept because OLK-6.6's tmi.c still calls it;
+  kvm_vcpu_trap_is_exec_fault() remains until the next patch converts
+  its last caller.
+- The existing OLK-6.6 cache-maintenance check in kvm_is_write_fault()
+  is preserved inside esr_abt_is_write_fault().
+
+Additional backport notes (OLK-6.6 branch):
+- Adapted for OLK-6.6: kvm_is_write_fault() is kept as a vcpu wrapper around
+  the new esr_abt_is_write_fault(), and kvm_handle_guest_abort() derives
+  fault_status/is_iabt/sea/write_fault from a single esr value. No PVM paths.
+
+Reviewed-by: Oliver Upton <oupton@kernel.org>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Reviewed-by: Fuad Tabba <fuad.tabba@linux.dev>
+Tested-by: Fuad Tabba <fuad.tabba@linux.dev>
+Link: https://patch.msgid.link/20260923-kvm-arm-prefault-v4-3-d4b0b4dfa8c3@kernel.org
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+Signed-off-by: Yanan Wang <wangyanan55@huawei.com>
+---
+ arch/arm64/include/asm/kvm_emulate.h | 15 ++++++++++-----
+ arch/arm64/kvm/mmu.c                 | 23 ++++++++++++-----------
+ 2 files changed, 22 insertions(+), 16 deletions(-)
+
+diff --git a/arch/arm64/include/asm/kvm_emulate.h b/arch/arm64/include/asm/kvm_emulate.h
+index f2ca178..d6af64d 100644
+--- a/arch/arm64/include/asm/kvm_emulate.h
++++ b/arch/arm64/include/asm/kvm_emulate.h
+@@ -473,9 +473,9 @@ static __always_inline int kvm_vcpu_sys_get_rt(struct kvm_vcpu *vcpu)
+ 	return ESR_ELx_SYS64_ISS_RT(esr);
+ }
+ 
+-static inline bool kvm_is_write_fault(struct kvm_vcpu *vcpu)
++static inline bool esr_abt_is_write_fault(unsigned long esr)
+ {
+-	if (kvm_vcpu_abt_iss1tw(vcpu)) {
++	if (esr_abt_is_s1ptw(esr)) {
+ 		/*
+ 		 * Only a permission fault on a S1PTW should be
+ 		 * considered as a write. Otherwise, page tables baked
+@@ -488,7 +488,7 @@ static inline bool kvm_is_write_fault(struct kvm_vcpu *vcpu)
+ 		 * first), then a permission fault to allow the flags
+ 		 * to be set.
+ 		 */
+-		switch (kvm_vcpu_trap_get_fault_type(vcpu)) {
++		switch (esr & ESR_ELx_FSC_TYPE) {
+ 		case ESR_ELx_FSC_PERM:
+ 			return true;
+ 		default:
+@@ -496,10 +496,15 @@ static inline bool kvm_is_write_fault(struct kvm_vcpu *vcpu)
+ 		}
+ 	}
+ 
+-	if (kvm_vcpu_trap_is_iabt(vcpu))
++	if (esr_trap_is_iabt(esr))
+ 		return false;
+ 
+-	return kvm_vcpu_dabt_iswrite(vcpu);
++	return esr_dabt_is_write(esr);
++}
++
++static inline bool kvm_is_write_fault(struct kvm_vcpu *vcpu)
++{
++	return esr_abt_is_write_fault(kvm_vcpu_get_esr(vcpu));
+ }
+ 
+ static inline unsigned long kvm_vcpu_get_mpidr_aff(struct kvm_vcpu *vcpu)
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index 346722b..5cdfb9b 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1822,21 +1822,22 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 	phys_addr_t fault_ipa;
+ 	struct kvm_memory_slot *memslot;
+ 	unsigned long hva, iss2;
++	unsigned long esr = kvm_vcpu_get_esr(vcpu);
+ 	bool is_iabt, write_fault, writable;
+ 	gfn_t gfn;
+ 	int ret, idx;
+ 
+-	fault_status = kvm_vcpu_trap_get_fault_type(vcpu);
++	fault_status = esr & ESR_ELx_FSC_TYPE;
+ 
+ 	fault_ipa = kvm_vcpu_get_fault_ipa(vcpu);
+-	is_iabt = kvm_vcpu_trap_is_iabt(vcpu);
++	is_iabt = esr_trap_is_iabt(esr);
+ 
+ #ifdef CONFIG_ARM64_HDBSS
+ 	/*
+ 	 * HDBSS buffer already flushed when enter handle_trap_exceptions().
+ 	 * Nothing to do here.
+ 	 */
+-	iss2 = ESR_ELx_ISS2(kvm_vcpu_get_esr(vcpu));
++	iss2 = ESR_ELx_ISS2(esr);
+ 	if (fault_status == ESR_ELx_FSC_PERM && (iss2 & ESR_ELx_HDBSSF))
+ 		return 1;
+ #endif
+@@ -1861,28 +1862,28 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 	}
+ 
+ 	/* Synchronous External Abort? */
+-	if (kvm_vcpu_abt_issea(vcpu)) {
++	if (esr_abt_is_sea(esr)) {
+ 		/*
+ 		 * For RAS the host kernel may handle this abort.
+ 		 * There is no need to pass the error into the guest.
+ 		 */
+-		if (kvm_handle_guest_sea(fault_ipa, kvm_vcpu_get_esr(vcpu)))
++		if (kvm_handle_guest_sea(fault_ipa, esr))
+ 			kvm_inject_vabt(vcpu);
+ 
+ 		return 1;
+ 	}
+ 
+-	trace_kvm_guest_fault(*vcpu_pc(vcpu), kvm_vcpu_get_esr(vcpu),
++	trace_kvm_guest_fault(*vcpu_pc(vcpu), esr,
+ 			      kvm_vcpu_get_hfar(vcpu), fault_ipa);
+ 
+ 	/* Check the stage-2 fault is trans. fault or write fault */
+ 	if (fault_status != ESR_ELx_FSC_FAULT &&
+ 	    fault_status != ESR_ELx_FSC_PERM &&
+ 	    fault_status != ESR_ELx_FSC_ACCESS) {
+-		kvm_err("Unsupported FSC: EC=%#x xFSC=%#lx ESR_EL2=%#lx\n",
+-			kvm_vcpu_trap_get_class(vcpu),
+-			(unsigned long)kvm_vcpu_trap_get_fault(vcpu),
+-			(unsigned long)kvm_vcpu_get_esr(vcpu));
++		kvm_err("Unsupported FSC: EC=%#lx xFSC=%#lx ESR_EL2=%#lx\n",
++			ESR_ELx_EC(esr),
++			(unsigned long)(esr & ESR_ELx_FSC),
++			(unsigned long)esr);
+ 		return -EFAULT;
+ 	}
+ 
+@@ -1891,7 +1892,7 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 	gfn = kvm_gpa_from_fault(vcpu->kvm, fault_ipa) >> PAGE_SHIFT;
+ 	memslot = gfn_to_memslot(vcpu->kvm, gfn);
+ 	hva = gfn_to_hva_memslot_prot(memslot, gfn, &writable);
+-	write_fault = kvm_is_write_fault(vcpu);
++	write_fault = esr_abt_is_write_fault(esr);
+ 	if (kvm_is_error_hva(hva) || (write_fault && !writable)) {
+ 		/*
+ 		 * The guest has put either its instructions or its page-tables
