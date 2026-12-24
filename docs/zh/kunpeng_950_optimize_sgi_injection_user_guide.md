@@ -1,6 +1,6 @@
 # SGI注入亲和性优化 用户指南
 
-本文档介绍鲲鹏950处理器上SGI注入亲和性优化特性的部署与使用，通过在VM首次运行时预计算MPIDR到vCPU索引的压缩映射表，将SGI分发路径从O(n)遍历优化为O(1)直接查找，适用于需要在鲲鹏950处理器上启用该优化特性的用户。
+本文档介绍SGI注入亲和性优化特性的使用。该特性将SGI分发路径中按MPIDR逐个遍历vCPU的查找方式（O(n)）优化为根据ICC_SGI1R_EL1寄存器中的亲和性字段直接计算目标vCPU编号并快速查找（O(1)），适用于需要降低SGI投递延迟的用户。
 
 ## 介绍
 
@@ -8,24 +8,24 @@
 
 在ARM64 KVM虚拟化中，虚拟机通过写ICC_SGI1R_EL1寄存器向目标vCPU发送SGI（Software Generated Interrupt，软件生成中断）。当Guest发送SGI时，KVM需要在宿主机侧根据亲和性信息计算目标MPIDR，再按照MPIDR遍历所有vCPU逐一匹配，时间复杂度为O(n)。当vCPU数量较多时，每次SGI投递都需要全量遍历，成为性能瓶颈。
 
-SGI注入亲和性优化特性通过在VM首次运行时预计算MPIDR到vCPU索引的压缩映射表（`kvm_mpidr_data`），将SGI分发路径从O(n)遍历优化为O(1)直接查找，显著降低SGI投递延迟。
+SGI注入亲和性优化特性重构了`vgic_v3_dispatch_sgi`函数的非广播分发路径：不再遍历所有vCPU逐个比较MPIDR亲和性，而是直接由ICC_SGI1R_EL1中的Affinity1、Affinity2、Affinity3字段和目标列表位图计算出目标vCPU编号，再通过`kvm_get_vcpu_by_id`直接查找对应的vCPU，将SGI分发路径从O(n)遍历优化为O(1)查找，显著降低SGI投递延迟。
 
 ### 功能架构
 
-SGI注入亲和性优化特性由MPIDR映射初始化模块、快速查找模块和SGI分发路径优化模块协同完成。
+SGI注入亲和性优化特性由SGI分发路径重构、目标vCPU快速定位和冗余匹配逻辑删除三个部分协同完成。
 
 | 模块 | 功能 |
 |--|--|
-| MPIDR映射初始化（kvm_init_mpidr_data） | 在VM首次运行时，分析所有vCPU的MPIDR亲和性，提取差异位构造压缩映射表，存入kvm->arch.mpidr_data。 |
-| 快速查找（kvm_mpidr_index / kvm_mpidr_to_vcpu） | 利用压缩映射表，将MPIDR亲和性直接转换为vCPU索引，无需遍历。 |
-| SGI分发路径优化（vgic_v3_dispatch_sgi） | 重写SGI分发逻辑，将原来的全量遍历改为按目标位图逐个直接查找，并提取vgic_v3_queue_sgi辅助函数。 |
+| SGI分发路径重构（vgic_v3_dispatch_sgi） | 将分发逻辑拆分为广播和非广播两条路径：广播路径遍历所有vCPU并跳过发送方自身，非广播路径按目标列表位图逐位处理。 |
+| 目标vCPU快速定位（kvm_get_vcpu_by_id） | 由ICC_SGI1R_EL1的Affinity1、Affinity2、Affinity3字段计算出目标vCPU编号，再通过vCPU索引直接定位，无需遍历匹配MPIDR。 |
+| 冗余匹配逻辑删除（match_mpidr） | 删除按MPIDR亲和性逐vCPU比较的match_mpidr函数，去掉SGI分发路径上的全量遍历。 |
 
 典型流程如下。
 
-1. VM首次运行时，`kvm_init_mpidr_data`分析所有vCPU的MPIDR，构造压缩映射表。
-2. Guest写ICC_SGI1R_EL1触发SGI分发。
-3. KVM根据亲和性信息计算目标MPIDR，通过映射表直接查找对应vCPU。
-4. 调用`vgic_v3_queue_sgi`向目标vCPU投递中断。
+1. Guest写ICC_SGI1R_EL1寄存器触发SGI分发。
+2. KVM解析寄存器中的IRM（广播）位，判断本次分发是广播还是非广播。
+3. 广播分发：遍历所有vCPU并跳过发送方自身，逐个投递中断；非广播分发：按目标列表位图逐位处理，由Affinity1、Affinity2、Affinity3字段计算目标vCPU编号。
+4. 通过`kvm_get_vcpu_by_id`直接定位目标vCPU，完成中断投递。
 
 ## 环境要求
 
@@ -42,25 +42,21 @@ SGI注入亲和性优化特性由MPIDR映射初始化模块、快速查找模块
 | 项目 | 版本或说明                    |
 |--|--------------------------|
 | OS | openEuler 24.03 LTS SP3 |
-| 内核源码基线 | OLK-6.6 6.6.0-135.0.0  |
+| 内核源码基线 | OLK-6.6 6.6.0-164.0.0 及以上版本 |
 
-## 获取并合入SGI优化补丁
+## 确认内核已包含SGI优化
 
-### 获取补丁
+SGI注入亲和性优化已合入openEuler OLK-6.6内核主线，自提交`2e8d4e82e2e5`（`KVM: arm64: vgic-v3: Optimize affinity-based SGI injection`）起提供，**无需再合入任何补丁**。
 
-1. SGI优化补丁获取链接如下。
+1. 在宿主机上确认当前运行的内核版本。
 
-   ```text
-   https://gitcode.com/boostkit/cloud-virtual/tree/master/kernel/kernel-6.6.0
+   ```bash
+   uname -r
    ```
 
-2. 需要获取以下补丁文件。
+   如果当前内核已包含该优化，可直接跳到[使用SGI注入亲和性优化特性](#使用SGI注入亲和性优化特性)章节验证特性是否生效。
 
-   `[kvm]arm64-vgic-v3-Optimize_affinity-based_SGI_injection.patch`
-
-### 获取目标内核源码
-
-1. 克隆openEuler内核源码并切换到`OLK-6.6`分支，确保源码包含tag 6.6.0-135.0.0。
+2. 如需自行编译内核，克隆openEuler内核源码并切换到`OLK-6.6`分支。
 
    ```bash
    git clone https://gitcode.com/openeuler/kernel.git -b OLK-6.6 --depth=1
@@ -68,34 +64,25 @@ SGI注入亲和性优化特性由MPIDR映射初始化模块、快速查找模块
    git branch --show-current
    ```
 
-2. 期望输出。
+   期望输出结果如下所示。
 
    ```output
    OLK-6.6
    ```
 
-### 合入补丁
-
-1. 合入补丁前，建议确认源码目录干净。
+3. 确认源码中已包含该优化的实现代码。
 
    ```bash
-   git status --short
+   grep -n 'kvm_get_vcpu_by_id' arch/arm64/kvm/vgic/vgic-mmio-v3.c
    ```
 
-    若命令没有输出，表示当前工作区没有未提交修改。
-
-2. 在内核源码根目录执行以下命令，合入SGI优化补丁。
-
-   ```bash
-   git apply -p1 ~/sgi-patch/[kvm]arm64:vgic-v3:Optimize_affinity-based_SGI_injection.patch
-   git log --oneline -n 1
-   ```
-
-   期望最新一条提交类似如下。
+   期望输出类似如下（行号以实际源码为准）。
 
    ```output
-   <newest> KVM: arm64: vgic-v3: Optimize affinity-based SGI injection
+   1170: struct kvm_vcpu *t_vcpu = kvm_get_vcpu_by_id(kvm, vcpuid);
    ```
+
+   如果没有匹配输出，说明源码基线早于该优化合入的时间点，请更新到包含提交`2e8d4e82e2e5`的内核版本。
 
 ## 编译并安装内核
 
@@ -180,4 +167,4 @@ make binrpm-pkg -j$(nproc)
 
 |文档版本|发布日期|修改说明|
 |-------|-------|-------|
-|01|2026-06-30|第一次正式发布。|
+|01|2026-12-30|第一次正式发布。|
