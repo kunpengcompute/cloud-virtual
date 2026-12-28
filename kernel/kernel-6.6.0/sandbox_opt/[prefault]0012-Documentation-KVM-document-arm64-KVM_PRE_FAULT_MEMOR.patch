@@ -1,0 +1,98 @@
+From 51fa5f4c8fde014a5e85d72905bad11201d2ae9f Mon Sep 17 00:00:00 2001
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Tue, 24 Nov 2026 16:01:10 +0800
+Subject: [PATCH 12/20] Documentation: KVM: document arm64 KVM_PRE_FAULT_MEMORY
+
+mainline inclusion
+from mainline-v7.4-rc1
+commit 28187f51e4c470c473350905141a8054ec0f1f2d
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10374
+CVE: NA
+
+Reference: https://github.com/torvalds/linux/commit/28187f51e4c470c473350905141a8054ec0f1f2d
+
+--------------------------------
+
+commit 28187f51e4c470c473350905141a8054ec0f1f2d upstream
+
+Update the KVM API documentation to reflect the fact that arm64 now
+supports this functionality.
+
+Also document error values and arm64-specific behaviour.
+
+[Backport note] Adapted for OLK-6.6:
+- The surrounding api.rst text differs slightly from the upstream base
+  (the original paragraph did not mention s390 and used a generic
+  "However, KVM does not mark ..." sentence). The new arm64/x86/s390
+  wording was applied on top of the OLK-6.6 text.
+
+Reviewed-by: Oliver Upton <oupton@kernel.org>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Reviewed-by: Fuad Tabba <fuad.tabba@linux.dev>
+Tested-by: Fuad Tabba <fuad.tabba@linux.dev>
+Link: https://patch.msgid.link/20260923-kvm-arm-prefault-v4-11-d4b0b4dfa8c3@kernel.org
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+Signed-off-by: Yanan Wang <wangyanan55@huawei.com>
+---
+ Documentation/virt/kvm/api.rst | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/Documentation/virt/kvm/api.rst b/Documentation/virt/kvm/api.rst
+index 8492aed..f4c76eb 100644
+--- a/Documentation/virt/kvm/api.rst
++++ b/Documentation/virt/kvm/api.rst
+@@ -6368,7 +6368,7 @@ See KVM_SET_USER_MEMORY_REGION2 for additional details.
+ ------------------------
+ 
+ :Capability: KVM_CAP_PRE_FAULT_MEMORY
+-:Architectures: none
++:Architectures: x86, s390, arm64
+ :Type: vcpu ioctl
+ :Parameters: struct kvm_pre_fault_memory (in/out)
+ :Returns: 0 if at least one page is processed, < 0 on error
+@@ -6376,11 +6376,15 @@ See KVM_SET_USER_MEMORY_REGION2 for additional details.
+ Errors:
+ 
+   ========== ===============================================================
++  EAGAIN     A race occurred before progress was made, but a retry may succeed.
+   EINVAL     The specified `gpa` and `size` were invalid (e.g. not
+-             page aligned, causes an overflow, or size is zero).
++             page aligned, causes an overflow, or size is zero), or the VM
++             is UCONTROL (s390).
+   ENOENT     The specified `gpa` is outside defined memslots.
++  ENOEXEC    The vCPU has not been initialised (arm64).
+   EINTR      An unmasked signal is pending and no page was processed.
+   EFAULT     The parameter address was invalid.
++  EHWPOISON  A poisoned host page was encountered.
+   EOPNOTSUPP Mapping memory for a GPA is unsupported by the
+              hypervisor, and/or for the current vCPU state/mode.
+   EIO        unexpected error conditions (also causes a WARN)
+@@ -6400,7 +6404,17 @@ Errors:
+ KVM_PRE_FAULT_MEMORY populates KVM's stage-2 page tables used to map memory
+ for the current vCPU state.  KVM maps memory as if the vCPU generated a
+ stage-2 read page fault, e.g. faults in memory as needed, but doesn't break
+-CoW.  However, KVM does not mark any newly created stage-2 PTE as Accessed.
++CoW.  On arm64, KVM marks newly created stage-2 PTEs as Accessed, as it
++does for any stage-2 fault, but leaves the Accessed state of existing PTEs
++unchanged.  On x86, KVM does not mark any newly created stage-2 PTE as
++Accessed, and for s390 it is not applicable.
++
++On arm64, a GPA is interpreted as an IPA, and never interpreted as the IPA
++of a nested guest. Pre-faulting only populates canonical stage-2 page
++tables.
++
++The feature is not supported on arm64 if the protected KVM (pKVM) feature
++is enabled.
+ 
+ In the case of confidential VM types where there is an initial set up of
+ private guest memory before the guest is 'finalized'/measured, this ioctl
+@@ -6415,7 +6429,7 @@ When the ioctl returns, the input values are updated to point to the
+ remaining range.  If `size` > 0 on return, the caller can just issue
+ the ioctl again with the same `struct kvm_map_memory` argument.
+ 
+-Shadow page tables cannot support this ioctl because they
++On x86, shadow page tables cannot support this ioctl because they
+ are indexed by virtual address or nested guest physical address.
+ Calling this ioctl when the guest is using shadow page tables (for
+ example because it is running a nested guest with nested page tables)

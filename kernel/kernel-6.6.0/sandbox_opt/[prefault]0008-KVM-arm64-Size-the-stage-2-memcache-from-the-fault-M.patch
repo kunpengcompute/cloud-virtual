@@ -1,0 +1,85 @@
+From b9a6f542d9ecba1bb098c9228a1e2df81c000377 Mon Sep 17 00:00:00 2001
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Tue, 24 Nov 2026 16:00:05 +0800
+Subject: [PATCH 08/20] KVM: arm64: Size the stage-2 memcache from the fault
+ MMU
+
+mainline inclusion
+from mainline-v7.4-rc1
+commit d27acc152c62f368d4d4d9d3f0faa891c154e4ce
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10374
+CVE: NA
+
+Reference: https://github.com/torvalds/linux/commit/d27acc152c62f368d4d4d9d3f0faa891c154e4ce
+
+--------------------------------
+
+commit d27acc152c62f368d4d4d9d3f0faa891c154e4ce upstream
+
+topup_mmu_memcache() sizes the page-table cache from
+vcpu->arch.hw_mmu, which is the MMU that faulted.
+
+Pass the target s2fd->mmu instead, so the mmu used can be controlled by the
+caller.
+
+For a guest abort this is vcpu->arch.hw_mmu, so this commit introduces no
+functional change in practice.
+
+However, it's necessary for a future change which introduces stage 2
+pre-faulting which must always target the canonical MMU regardless of the
+vCPU's last-run context.
+
+No functional change intended.
+
+[Backport note] Adapted for OLK-6.6:
+- OLK-6.6 has no topup_mmu_memcache() helper and sizes the cache inline
+  in user_mem_abort() via kvm_mmu_cache_min_pages(kvm), which derives the
+  level count from kvm->arch.vtcr rather than from a kvm_s2_mmu.
+- A small kvm_mmu_cache_min_pages_mmu() wrapper recovers the owning kvm
+  from the target MMU and is used by user_mem_abort(), preserving the
+  upstream intent of sizing the cache from the fault MMU.
+- The PVM path sizes its cache from the same fault MMU; the existing
+  PVM_PGTABLE_LEVELS() lower bound is still applied afterwards.
+
+Additional backport notes (OLK-6.6 branch):
+- OLK-6.6 tops the cache up inline with kvm_mmu_cache_min_pages(kvm), so
+  kvm_mmu_cache_min_pages_mmu() is added and used instead of a local
+  cache_min_pages variable.
+
+Reviewed-by: Oliver Upton <oupton@kernel.org>
+Reviewed-by: Fuad Tabba <fuad.tabba@linux.dev>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Tested-by: Fuad Tabba <fuad.tabba@linux.dev>
+Link: https://patch.msgid.link/20260923-kvm-arm-prefault-v4-7-d4b0b4dfa8c3@kernel.org
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+Signed-off-by: Yanan Wang <wangyanan55@huawei.com>
+---
+ arch/arm64/kvm/mmu.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index 232c9d0..4fdba52 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1530,6 +1530,11 @@ struct kvm_s2_fault_result {
+ 	unsigned long mapping_size;
+ };
+ 
++static int kvm_mmu_cache_min_pages_mmu(struct kvm_s2_mmu *mmu)
++{
++	return kvm_mmu_cache_min_pages(kvm_s2_mmu_to_kvm(mmu));
++}
++
+ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 			  unsigned long fault_status,
+ 			  struct kvm_s2_fault_result *fault_result)
+@@ -1587,7 +1592,7 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	if (fault_status != ESR_ELx_FSC_PERM ||
+ 	    (logging_active && write_fault)) {
+ 		ret = kvm_mmu_topup_memory_cache(memcache,
+-						 kvm_mmu_cache_min_pages(kvm));
++						 kvm_mmu_cache_min_pages_mmu(mmu));
+ 		if (ret)
+ 			return ret;
+ 	}

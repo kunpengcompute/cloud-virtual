@@ -1,0 +1,1571 @@
+From acf17deff5cdb4cbda9216aee1666da54a469674 Mon Sep 17 00:00:00 2001
+From: North-C <liuyuqingxd@foxmail.com>
+Date: Wed, 2 Dec 2026 19:05:02 +0800
+Subject: [PATCH] perf(prefault): backport ARM64 template prefault to v0.5.1
+
+Capture per-template ARM64 4 KiB startup page-fault access profiles
+(R/W/X) during AppSnapshot template creation and batch-replay them into
+KVM Stage-2 page tables before vCPU resume on sandbox restore.
+
+Key hardening included in this v0.5.1 backport over the initial v0.7.1
+PR (!49):
+- Gate template training and restore replay with
+  config.PrefaultProfileEnabled() (requiring host.memory.prefault_profile,
+  arm64, and 4 KiB host pages) so unopted or incompatible hosts are
+  unaffected during template builds.
+- Destroy the temporary training VM before cleaning up snapshot memory
+  objects when training fails.
+- Strip both AnnotationMemoryPrefaultProfile and
+  AnnotationAppSnapshotCreate from caller-supplied OCI annotations.
+- Enforce one-shot TemplateProfileState transitions, local snapshot path
+  validation, and VMM prefault_capture cleanup on resume failure,
+  shutdown, and reboot.
+- Replace raw-pointer KVM profile ioctl plumbing with slice-checked
+  Option<&mut [u8]>, compile-time UAPI size assertions, checked
+  u32::try_from run count, O_NOFOLLOW|O_NONBLOCK bounded reads, atomic
+  0600 file creation, and 4 KiB page-size/overflow checks.
+
+Backported onto CubeSandbox v0.5.1 (a164417f497234a0d787cb328b0ae96480b1569b).
+Requires the companion ARM64 KVM prefault profile and batch replay kernel
+patches in kernel/kernel-6.6.0/sandbox_opt/.
+
+BoostKit-PR: boostkit/CubeSandbox!49
+BoostKit-commit: 81ebd2f800d7b485e5cb89a6b493726d511eee58
+Signed-off-by: North-C <liuyuqingxd@foxmail.com>
+---
+ CubeShim/shim/src/container/mod.rs            |  25 ++
+ .../shim/src/hypervisor/cube_hypervisor.rs    |  13 +
+ CubeShim/shim/src/sandbox/config.rs           |   8 +
+ CubeShim/shim/src/sandbox/sb.rs               | 115 ++++++-
+ CubeShim/shim/src/service/update_ext.rs       |  20 ++
+ Cubelet/dynamicconf/conf.yaml                 |   4 +
+ Cubelet/pkg/config/config.go                  |  23 +-
+ Cubelet/pkg/config/prefault_test.go           |  26 ++
+ Cubelet/pkg/constants/const.go                |   6 +-
+ Cubelet/plugins/cbri/cubeboxcbri/cubebox.go   |   3 +
+ Cubelet/services/cubebox/appsnapshot.go       |  22 ++
+ Cubelet/services/cubebox/check.go             |  11 +
+ Cubelet/services/cubebox/check_test.go        |  22 ++
+ Cubelet/services/cubebox/service.go           |   1 +
+ Cubelet/services/cubebox/template_profile.go  |  97 ++++++
+ .../services/cubebox/template_profile_test.go |  59 ++++
+ hypervisor/hypervisor/src/cpu.rs              |   8 +
+ hypervisor/hypervisor/src/kvm/mod.rs          |  61 +++-
+ hypervisor/hypervisor/src/lib.rs              |   3 +
+ hypervisor/hypervisor/src/prefault.rs         |  39 +++
+ hypervisor/hypervisor/src/vm.rs               |  10 +
+ hypervisor/vmm/src/api/mod.rs                 |   3 +
+ hypervisor/vmm/src/config.rs                  |   8 +
+ hypervisor/vmm/src/cpu.rs                     |   5 +
+ hypervisor/vmm/src/lib.rs                     |  46 +++
+ hypervisor/vmm/src/prefault.rs                | 311 ++++++++++++++++++
+ hypervisor/vmm/src/seccomp_filters.rs         |  14 +
+ hypervisor/vmm/src/vm.rs                      |  22 ++
+ 28 files changed, 970 insertions(+), 15 deletions(-)
+ create mode 100644 Cubelet/pkg/config/prefault_test.go
+ create mode 100644 Cubelet/services/cubebox/template_profile.go
+ create mode 100644 Cubelet/services/cubebox/template_profile_test.go
+ create mode 100644 hypervisor/hypervisor/src/prefault.rs
+ create mode 100644 hypervisor/vmm/src/prefault.rs
+
+diff --git a/CubeShim/shim/src/container/mod.rs b/CubeShim/shim/src/container/mod.rs
+index 043fef2d..9f37b975 100644
+--- a/CubeShim/shim/src/container/mod.rs
++++ b/CubeShim/shim/src/container/mod.rs
+@@ -426,6 +426,31 @@ impl Container {
+         self.id == self.real_id
+     }
+ 
++    /// Reuse the agent's restored-container RPC for the live process in this snapshot.
++    #[cfg(target_arch = "aarch64")]
++    pub async fn train_restored_container(
++        &mut self,
++        client: &Arc<Mutex<agent_ttrpc::AgentServiceClient>>,
++    ) -> CResult<()> {
++        let mut spec = self.get_pb_spec()?;
++        spec.mut_annotations()
++            .insert(ANNO_APP_SNAPSHOT_CONTAINER_ID.to_string(), self.id.clone());
++        let req = agent::CreateContainerRequest {
++            container_id: self.id.clone(),
++            exec_id: self.id.clone(),
++            OCI: Some(spec).into(),
++            ..Default::default()
++        };
++        self.client = Some(Arc::clone(client));
++        client
++            .lock()
++            .await
++            .create_container(self.ctx.clone(), &req)
++            .await
++            .map_err(|e| format!("train restored container: {}", e))?;
++        Ok(())
++    }
++
+     pub async fn create_container(&mut self) -> CResult<()> {
+         let mut stat = self.new_stat(stat_defer::CALLEE_ACT_CREATE_CONTAINER.to_string());
+         let req = agent::CreateContainerRequest {
+diff --git a/CubeShim/shim/src/hypervisor/cube_hypervisor.rs b/CubeShim/shim/src/hypervisor/cube_hypervisor.rs
+index f11a3fe0..eeb55f73 100644
+--- a/CubeShim/shim/src/hypervisor/cube_hypervisor.rs
++++ b/CubeShim/shim/src/hypervisor/cube_hypervisor.rs
+@@ -135,6 +135,19 @@ impl CubeHypervisor {
+         Ok(())
+     }
+ 
++    #[cfg(target_arch = "aarch64")]
++    pub async fn finish_template_profile(&self) -> CResult<()> {
++        self.ch
++            .as_ref()
++            .ok_or("VMM channel missing during template profiling")?
++            .lock()
++            .await
++            .send_request(ApiRequest::VmPrefaultFinish)
++            .map_err(|e| format!("finish template profile: {}", e))?
++            .map_err(|e| format!("finish template profile: {}", e))?;
++        Ok(())
++    }
++
+     pub async fn snapshot_vm(&self, path: &str, snapshot_type: SnapshotType) -> CResult<()> {
+         let ch = self.ch.as_ref().unwrap().lock().await;
+         let snap_config = Arc::new(SnapshotConfig {
+diff --git a/CubeShim/shim/src/sandbox/config.rs b/CubeShim/shim/src/sandbox/config.rs
+index 8ce5e083..8eda2940 100644
+--- a/CubeShim/shim/src/sandbox/config.rs
++++ b/CubeShim/shim/src/sandbox/config.rs
+@@ -28,6 +28,8 @@ pub const ANNO_SNAPSHOT_BASE: &str = "cube.vm.snapshot.base.path";
+ pub const ANNO_SNAPSHOT_MEMORY_VOL_URL: &str = "cube.vm.snapshot.memory_vol_url";
+ pub const ANNO_APP_SNAPSHOT_CREATE: &str = "cube.appsnapshot.create";
+ pub const ANNO_APP_SNAPSHOT_RESTORE: &str = "cube.appsnapshot.restore";
++/// Host-owned opt-in for ARM64 KVM template profiling and replay.
++pub const ANNO_MEMORY_PREFAULT_PROFILE: &str = "cube.memory.prefault_profile";
+ 
+ pub const SHARE_CACHE_ALWAYS: u8 = 1;
+ pub const SHARE_CACHE_NEVER: u8 = 2;
+@@ -58,6 +60,7 @@ pub struct Config {
+     pub notify_snapshot_ret: bool,
+     pub app_snapshot_create: bool,
+     pub app_snapshot_restore: bool,
++    pub memory_prefault_profile: bool,
+     /// Extra kernel cmdline parameters injected through annotations.
+     pub extra_kernel_params: Vec<String>,
+ }
+@@ -169,6 +172,10 @@ impl Config {
+             ));
+         }
+ 
++        let memory_prefault_profile = anno
++            .get(ANNO_MEMORY_PREFAULT_PROFILE)
++            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
++
+         let mut virtiofs = Vec::new();
+         if let Some(anno) = anno.get(ANNO_VIRTIOFS) {
+             virtiofs = Utils::anno_to_obj::<Vec<VirtioFs>>(anno)?;
+@@ -211,6 +218,7 @@ impl Config {
+             notify_snapshot_ret,
+             app_snapshot_create,
+             app_snapshot_restore,
++            memory_prefault_profile,
+             extra_kernel_params,
+         };
+         Ok(c)
+diff --git a/CubeShim/shim/src/sandbox/sb.rs b/CubeShim/shim/src/sandbox/sb.rs
+index 71ef17ab..64d448f8 100644
+--- a/CubeShim/shim/src/sandbox/sb.rs
++++ b/CubeShim/shim/src/sandbox/sb.rs
+@@ -55,6 +55,14 @@ enum SandBoxState {
+     Exited,
+ }
+ 
++#[cfg(target_arch = "aarch64")]
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum TemplateProfileState {
++    Idle,
++    Training,
++    Finished,
++}
++
+ #[derive(Clone)]
+ pub struct SandBox {
+     id: String,
+@@ -71,6 +79,8 @@ pub struct SandBox {
+     tx_containerd: Sender<(String, Box<dyn MessageDyn>)>,
+     debug: bool,
+     state: Arc<Mutex<SandBoxState>>,
++    #[cfg(target_arch = "aarch64")]
++    template_profile: TemplateProfileState,
+     tx_monitor_exited: Option<Sender<()>>,
+     monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
+     tx_oom_exited: Option<Sender<()>>,
+@@ -111,6 +121,8 @@ impl SandBox {
+             tx_containerd,
+             debug,
+             state: Arc::new(Mutex::new(SandBoxState::Normal)),
++            #[cfg(target_arch = "aarch64")]
++            template_profile: TemplateProfileState::Idle,
+             tx_monitor_exited: None,
+             monitor_handle: None,
+             tx_oom_exited: None,
+@@ -435,9 +447,12 @@ impl SandBox {
+ 
+     pub async fn create_sandbox(&mut self) -> CResult<()> {
+         let snapshot = self.start_vm().await?;
++        self.initialize_guest(snapshot, false).await
++    }
+ 
++    async fn initialize_guest(&mut self, snapshot: bool, training: bool) -> CResult<()> {
+         //todo: app snapshot
+-        if self.conf.notify_snapshot_ret {
++        if self.conf.notify_snapshot_ret && !training {
+             if let Err(e) = AsyncUtils::notify_snapshot_ret(&self.id, snapshot).await {
+                 warnf!(self.log, "notify restore ret to oss failed:{}", e);
+             }
+@@ -452,7 +467,7 @@ impl SandBox {
+         }
+ 
+         //add vfio device
+-        if !self.app_snapshot_restore() {
++        if !self.app_snapshot_restore() && !training {
+             self.add_device().await?;
+         }
+ 
+@@ -484,7 +499,7 @@ impl SandBox {
+             req.start_mode = protoc::agent::StartMode::SNAPSHOT;
+         }
+ 
+-        if self.app_snapshot_restore() {
++        if self.app_snapshot_restore() || training {
+             req.start_mode = protoc::agent::StartMode::RESTORE;
+         }
+ 
+@@ -873,7 +888,6 @@ impl SandBox {
+         let pmems = Utils::restore_pmems_config(&self.conf.pmem);
+         let vsock = Utils::gen_vsock_config(&self.id);
+ 
+-        let ch = self.ch.as_mut().unwrap().lock().await;
+         let config = RestoreConfig {
+             source_url: PathBuf::from(snapshot),
+             fs: Some(fss),
+@@ -882,10 +896,17 @@ impl SandBox {
+             pmem: Some(pmems),
+             vsock: Some(vsock),
+             memory_vol_url: restore_memory_vol_url,
++            prefault_profile: self.app_snapshot_restore() && self.conf.memory_prefault_profile,
+             ..Default::default()
+         };
+ 
+-        ch.restore_vm(config).await?;
++        self.ch
++            .as_ref()
++            .ok_or("VMM missing during template restore")?
++            .lock()
++            .await
++            .restore_vm(config)
++            .await?;
+         /*
+         let ev = ch
+             .wait_notify(Duration::from_nanos(self.ctx.timeout_nano as u64))
+@@ -1225,6 +1246,68 @@ impl SandBox {
+         self.resume_vm_with_config(None).await
+     }
+ 
++    /// Re-enter the disposable builder from the final AppSnapshot.
++    #[cfg(target_arch = "aarch64")]
++    pub async fn train_template(
++        &mut self,
++        source_url: PathBuf,
++        memory_vol_url: String,
++    ) -> CResult<()> {
++        if !self.app_snapshot_create() || !self.conf.memory_prefault_profile {
++            return Err("prefault training requires an opted-in template builder".into());
++        }
++        if self.template_profile != TemplateProfileState::Idle {
++            return Err("template profiling can only be started once".into());
++        }
++        let snapshot = source_url
++            .to_str()
++            .and_then(|url| url.strip_prefix("file://"))
++            .map(std::path::Path::new)
++            .filter(|path| path.is_absolute() && path.file_name().is_some_and(|n| n == "snapshot"))
++            .ok_or("template training requires a local snapshot directory")?;
++        if !snapshot.is_dir() || memory_vol_url.trim().is_empty() {
++            return Err("template training requires final snapshot metadata and memory".into());
++        }
++        // Consume the one-shot attempt even if the disposable VM fails to restore.
++        self.template_profile = TemplateProfileState::Finished;
++        self.stop_vm_for_restore().await?;
++        let config = RestoreConfig {
++            source_url,
++            memory_vol_url: Some(memory_vol_url),
++            prefault_capture: true,
++            ..Default::default()
++        };
++        self.restore_paused_vm(Some(config)).await?;
++        self.initialize_guest(true, true).await?;
++
++        let client = self
++            .client
++            .as_ref()
++            .ok_or("guest agent missing during training")?;
++        let mut containers = self.containers.lock().await;
++        for container in containers.values_mut() {
++            container.train_restored_container(client).await?;
++        }
++        *self.state.lock().await = SandBoxState::Normal;
++        self.template_profile = TemplateProfileState::Training;
++        Ok(())
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    pub async fn finish_template_profile(&mut self) -> CResult<()> {
++        if self.template_profile != TemplateProfileState::Training || !self.normal().await {
++            return Err("no active template profile to finish".into());
++        }
++        self.template_profile = TemplateProfileState::Finished;
++        self.ch
++            .as_ref()
++            .ok_or("VMM missing during template profiling")?
++            .lock()
++            .await
++            .finish_template_profile()
++            .await
++    }
++
+     /// Rollback: delete the current VM, then resume from a caller-supplied
+     /// snapshot. Uses `VmDelete` instead of a temporary checkpoint snapshot,
+     /// which avoids the I/O cost of writing VM memory to disk.
+@@ -1237,9 +1320,13 @@ impl SandBox {
+     ///   new backend-file descriptors.
+     pub async fn rollback_vm(&mut self, target_config: RestoreConfig) -> CResult<()> {
+         if target_config.source_url.as_os_str().is_empty() {
+-            return Err(format!("rollback restore_config.source_url is empty").into());
++            return Err("rollback restore_config.source_url is empty".into());
+         }
++        self.stop_vm_for_restore().await?;
++        self.resume_vm_with_config(Some(target_config)).await
++    }
+ 
++    async fn stop_vm_for_restore(&mut self) -> CResult<()> {
+         {
+             let mut state = self.state.lock().await;
+             if *state != SandBoxState::Normal {
+@@ -1282,7 +1369,7 @@ impl SandBox {
+             }
+         }
+ 
+-        self.resume_vm_with_config(Some(target_config)).await
++        Ok(())
+     }
+ 
+     async fn delete_vm(&mut self) -> CResult<()> {
+@@ -1290,7 +1377,7 @@ impl SandBox {
+         ch.delete_vm().await
+     }
+ 
+-    async fn resume_vm_with_config(&mut self, config: Option<RestoreConfig>) -> CResult<()> {
++    async fn restore_paused_vm(&self, config: Option<RestoreConfig>) -> CResult<()> {
+         {
+             let state = self.state.lock().await;
+             if *state != SandBoxState::Paused {
+@@ -1299,7 +1386,12 @@ impl SandBox {
+         }
+         //resume vm
+         {
+-            let ch = self.ch.as_mut().unwrap().lock().await;
++            let ch = self
++                .ch
++                .as_ref()
++                .ok_or("VMM missing during restore")?
++                .lock()
++                .await;
+             match config {
+                 Some(restore_config) => {
+                     ch.resume_vm_cube_with_config(restore_config).await?;
+@@ -1312,6 +1404,11 @@ impl SandBox {
+             }
+         }
+ 
++        Ok(())
++    }
++
++    async fn resume_vm_with_config(&mut self, config: Option<RestoreConfig>) -> CResult<()> {
++        self.restore_paused_vm(config).await?;
+         self.connect_agent().await?;
+ 
+         if self.client.is_none() {
+diff --git a/CubeShim/shim/src/service/update_ext.rs b/CubeShim/shim/src/service/update_ext.rs
+index ac6359d0..e2d39e92 100644
+--- a/CubeShim/shim/src/service/update_ext.rs
++++ b/CubeShim/shim/src/service/update_ext.rs
+@@ -82,6 +82,7 @@ impl From<RollbackRestoreConfig> for RestoreConfig {
+             prefault: r.prefault,
+             dirty_log: r.dirty_log,
+             memory_vol_url: r.memory_vol_url,
++            ..Default::default()
+         }
+     }
+ }
+@@ -138,6 +139,25 @@ pub async fn update_route(
+     };
+ 
+     match action {
++        #[cfg(target_arch = "aarch64")]
++        "TrainTemplate" => {
++            #[derive(Deserialize)]
++            #[serde(deny_unknown_fields)]
++            struct TemplateTrainingConfig {
++                source_url: PathBuf,
++                memory_vol_url: String,
++            }
++
++            let raw = annos
++                .get(ANNO_ROLLBACK_RESTORE_CONFIG)
++                .ok_or("template training config missing")?;
++            let config: TemplateTrainingConfig = serde_json::from_str(raw)
++                .map_err(|e| format!("invalid template training config: {}", e))?;
++            sb.train_template(config.source_url, config.memory_vol_url)
++                .await
++        }
++        #[cfg(target_arch = "aarch64")]
++        "FinishTemplateProfile" => sb.finish_template_profile().await,
+         "RollbackSnapshot" => do_rollback_snapshot(sb, annos, log).await,
+         unknown => Err(format!("unknown update ext action: {}", unknown).into()),
+     }
+diff --git a/Cubelet/dynamicconf/conf.yaml b/Cubelet/dynamicconf/conf.yaml
+index e669703d..b511d730 100644
+--- a/Cubelet/dynamicconf/conf.yaml
++++ b/Cubelet/dynamicconf/conf.yaml
+@@ -16,6 +16,10 @@ common:
+ 
+ host:
+   scheduler_label: "default-cluster"
++  memory:
++    # Train and replay template KVM page profiles on ARM64 hosts with 4 KiB
++    # pages and the matching KVM profiling and batch-prefault interfaces.
++    prefault_profile: false
+   quota:
+     mcpu_limit: 0
+     mem_limit: ""
+diff --git a/Cubelet/pkg/config/config.go b/Cubelet/pkg/config/config.go
+index b6fc52dd..6bc72ddf 100644
+--- a/Cubelet/pkg/config/config.go
++++ b/Cubelet/pkg/config/config.go
+@@ -9,6 +9,7 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"os"
++	"runtime"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -40,9 +41,25 @@ type Config struct {
+ }
+ 
+ type HostConf struct {
+-	Quota          HostConfigQuota `yaml:"quota"`
+-	GC             HostConfigGC    `yaml:"gc"`
+-	SchedulerLabel string          `yaml:"scheduler_label"`
++	Quota          HostConfigQuota  `yaml:"quota"`
++	GC             HostConfigGC     `yaml:"gc"`
++	Memory         HostConfigMemory `yaml:"memory"`
++	SchedulerLabel string           `yaml:"scheduler_label"`
++}
++
++type HostConfigMemory struct {
++	// PrefaultProfile enables template profile training and replay on compatible hosts.
++	PrefaultProfile bool `yaml:"prefault_profile"`
++}
++
++// PrefaultProfileEnabled reports whether the host opted into ARM64 4 KiB
++// template profile training and replay.
++func PrefaultProfileEnabled() bool {
++	return prefaultProfileEnabled(GetHostConf().Memory.PrefaultProfile, runtime.GOARCH, os.Getpagesize())
++}
++
++func prefaultProfileEnabled(enabled bool, arch string, pageSize int) bool {
++	return enabled && arch == "arm64" && pageSize == 4096
+ }
+ 
+ type HostConfigQuota struct {
+diff --git a/Cubelet/pkg/config/prefault_test.go b/Cubelet/pkg/config/prefault_test.go
+new file mode 100644
+index 00000000..ff55a1af
+--- /dev/null
++++ b/Cubelet/pkg/config/prefault_test.go
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package config
++
++import "testing"
++
++func TestPrefaultProfileHostGate(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		enabled bool
++		arch    string
++		page    int
++		want    bool
++	}{
++		{name: "opted-in ARM64 4 KiB", enabled: true, arch: "arm64", page: 4096, want: true},
++		{name: "explicitly disabled", arch: "arm64", page: 4096},
++		{name: "unsupported architecture", enabled: true, arch: "amd64", page: 4096},
++		{name: "unsupported page size", enabled: true, arch: "arm64", page: 65536},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := prefaultProfileEnabled(tc.enabled, tc.arch, tc.page); got != tc.want {
++				t.Fatalf("host policy enabled = %t, want %t", got, tc.want)
++			}
++		})
++	}
++}
+diff --git a/Cubelet/pkg/constants/const.go b/Cubelet/pkg/constants/const.go
+index 29e2e53c..4071840e 100644
+--- a/Cubelet/pkg/constants/const.go
++++ b/Cubelet/pkg/constants/const.go
+@@ -236,8 +236,10 @@ const (
+ 	AnnotationsCubeMsgKey         = "cube.msg.dev.path"
+ 	AnnotationsProduct            = "cube.product"
+ 
+-	AnnotationVMSnapshotPath           = "cube.vm.snapshot.base.path"
+-	AnnotationVMSnapshotMemoryVolURL   = "cube.vm.snapshot.memory_vol_url"
++	AnnotationVMSnapshotPath         = "cube.vm.snapshot.base.path"
++	AnnotationVMSnapshotMemoryVolURL = "cube.vm.snapshot.memory_vol_url"
++	// AnnotationMemoryPrefaultProfile is written by Cubelet from host policy.
++	AnnotationMemoryPrefaultProfile    = "cube.memory.prefault_profile"
+ 	AnnotationPmemContainerPrefix      = "pmem-cntr"
+ 	AnnotationPmemLangPrefix           = "pmem-lang"
+ 	AnnotationPmemCubeBoxImageIDPrefix = "pmem-cubebox-image"
+diff --git a/Cubelet/plugins/cbri/cubeboxcbri/cubebox.go b/Cubelet/plugins/cbri/cubeboxcbri/cubebox.go
+index f112b243..2fa1e492 100644
+--- a/Cubelet/plugins/cbri/cubeboxcbri/cubebox.go
++++ b/Cubelet/plugins/cbri/cubeboxcbri/cubebox.go
+@@ -11,6 +11,7 @@ import (
+ 	"math"
+ 	"os"
+ 	"path/filepath"
++	"strconv"
+ 	"strings"
+ 
+ 	"github.com/containerd/containerd/v2/core/containers"
+@@ -23,6 +24,7 @@ import (
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/errorcode/v1"
+ 	cubeimages "github.com/tencentcloud/CubeSandbox/Cubelet/api/services/images/v1"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/cbri"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/pmem"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
+@@ -163,6 +165,7 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
+ 	}
+ 	annotations[constants.AnnotationsVMKernelPath] = kernelPath
+ 	annotations[constants.AnnotationsProduct] = e.config.instanceType
++	annotations[constants.AnnotationMemoryPrefaultProfile] = strconv.FormatBool(config.PrefaultProfileEnabled())
+ 
+ 	if flowOpts.IsCreateSnapshot() {
+ 		annotations[constants.AnnotationAppSnapshotCreate] = "true"
+diff --git a/Cubelet/services/cubebox/appsnapshot.go b/Cubelet/services/cubebox/appsnapshot.go
+index 7af25228..5c1511eb 100644
+--- a/Cubelet/services/cubebox/appsnapshot.go
++++ b/Cubelet/services/cubebox/appsnapshot.go
+@@ -22,6 +22,7 @@ import (
+ 
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/errorcode/v1"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
+@@ -320,6 +321,16 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
+ 		return rsp, nil
+ 	}
+ 
++	// Train against the exact memory snapshot that will be published. The
++	// disposable builder keeps its private rootfs after the rootfs snapshot.
++	var trainingErr error
++	if config.PrefaultProfileEnabled() {
++		trainingErr = s.trainTemplateProfile(ctx, sandboxID, createReq, tmpSnapshotPath, memoryObject.DevPath)
++		if trainingErr != nil {
++			stepLog.Errorf("Failed to train template startup profile: %v", trainingErr)
++		}
++	}
++
+ 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
+ 	destroyCtx, destroyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+ 	defer destroyCancel()
+@@ -353,6 +364,17 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
+ 	}
+ 	temporaryCubeboxDestroyed = true
+ 
++	// Destroy the training VM before removing its memory backing file.
++	if trainingErr != nil {
++		if err := os.RemoveAll(tmpSnapshotPath); err != nil { // NOCC:Path Traversal()
++			stepLog.Warnf("Failed to remove temporary snapshot metadata: %v", err)
++		}
++		cleanupCowSnapshotObjects(destroyCtx, stepLog, memoryObject, rootfsObject)
++		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
++		rsp.Ret.RetMsg = fmt.Sprintf("template startup profile failed: %v", trainingErr)
++		return rsp, nil
++	}
++
+ 	if err := deactivateCowSnapshotObjects(ctx, stepLog, memoryObject, rootfsObject); err != nil {
+ 		os.RemoveAll(tmpSnapshotPath) // NOCC:Path Traversal()
+ 		cleanupSnapshotObjects()
+diff --git a/Cubelet/services/cubebox/check.go b/Cubelet/services/cubebox/check.go
+index fd7db188..194342f7 100644
+--- a/Cubelet/services/cubebox/check.go
++++ b/Cubelet/services/cubebox/check.go
+@@ -64,6 +64,17 @@ func checkParam(ctx context.Context, realReq *cubebox.RunCubeSandboxRequest) err
+ 	}
+ }
+ 
++// stripReservedAnnotations keeps host policy and the template-build marker
++// out of caller-supplied OCI annotations. Cubelet writes those keys separately.
++func stripReservedAnnotations(req *cubebox.RunCubeSandboxRequest) {
++	for _, key := range [...]string{constants.AnnotationMemoryPrefaultProfile, constants.AnnotationAppSnapshotCreate} {
++		delete(req.GetAnnotations(), key)
++		for _, c := range req.GetContainers() {
++			delete(c.GetAnnotations(), key)
++		}
++	}
++}
++
+ func checkContainerName(name string, nameSet *sets.String) error {
+ 	if name == "" {
+ 		return fmt.Errorf("must provide container name")
+diff --git a/Cubelet/services/cubebox/check_test.go b/Cubelet/services/cubebox/check_test.go
+index fb33c3de..596cdd6e 100644
+--- a/Cubelet/services/cubebox/check_test.go
++++ b/Cubelet/services/cubebox/check_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"k8s.io/apimachinery/pkg/util/sets"
+ 
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+ )
+ 
+ func TestCheckReqVolumes(t *testing.T) {
+@@ -312,3 +313,24 @@ func TestCheckParamExposedPorts(t *testing.T) {
+ 		assert.Contains(t, err.Error(), "at most 4")
+ 	})
+ }
++
++func TestStripReservedAnnotations(t *testing.T) {
++	req := &cubebox.RunCubeSandboxRequest{
++		Annotations: map[string]string{
++			constants.AnnotationMemoryPrefaultProfile:    "true",
++			constants.AnnotationAppSnapshotCreate:        "true",
++			constants.MasterAnnotationsAppSnapshotCreate: "true",
++		},
++		Containers: []*cubebox.ContainerConfig{
++			{Annotations: map[string]string{
++				constants.AnnotationMemoryPrefaultProfile: "true",
++				constants.AnnotationAppSnapshotCreate:     "true",
++				"unrelated":                               "value",
++			}},
++		},
++	}
++	stripReservedAnnotations(req)
++	assert.Equal(t, map[string]string{constants.MasterAnnotationsAppSnapshotCreate: "true"}, req.GetAnnotations())
++	assert.Equal(t, map[string]string{"unrelated": "value"}, req.GetContainers()[0].GetAnnotations())
++	stripReservedAnnotations(&cubebox.RunCubeSandboxRequest{})
++}
+diff --git a/Cubelet/services/cubebox/service.go b/Cubelet/services/cubebox/service.go
+index 33b53e5a..7d5b970d 100644
+--- a/Cubelet/services/cubebox/service.go
++++ b/Cubelet/services/cubebox/service.go
+@@ -232,6 +232,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
+ 		rsp.Ret.RetCode = rerr.Code()
+ 		return rsp, nil
+ 	}
++	stripReservedAnnotations(req)
+ 	SetRunCubeSandboxRequestDefaultValue(req)
+ 
+ 	start := time.Now()
+diff --git a/Cubelet/services/cubebox/template_profile.go b/Cubelet/services/cubebox/template_profile.go
+new file mode 100644
+index 00000000..da6afaba
+--- /dev/null
++++ b/Cubelet/services/cubebox/template_profile.go
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package cubebox
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"path/filepath"
++	"time"
++
++	"github.com/containerd/containerd/v2/client"
++	"github.com/containerd/containerd/v2/pkg/namespaces"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
++	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
++)
++
++const (
++	shimUpdateTrainTemplateAction         = "TrainTemplate"
++	shimUpdateFinishTemplateProfileAction = "FinishTemplateProfile"
++)
++
++// runTemplateProfile completes training before the caller publishes the template.
++func runTemplateProfile(ctx context.Context, restore rollbackRestoreConfig, update func(context.Context, map[string]string) error, probe func(context.Context) error) error {
++	config, err := json.Marshal(restore)
++	if err != nil {
++		return fmt.Errorf("encode template profile restore config: %w", err)
++	}
++	if err := update(ctx, map[string]string{
++		shimUpdateActionAnnotation:          shimUpdateTrainTemplateAction,
++		shimUpdateRollbackRestoreAnnotation: string(config),
++	}); err != nil {
++		return fmt.Errorf("restore training VM: %w", err)
++	}
++	if err := probe(ctx); err != nil {
++		return fmt.Errorf("training readiness: %w", err)
++	}
++	if err := update(ctx, map[string]string{shimUpdateActionAnnotation: shimUpdateFinishTemplateProfileAction}); err != nil {
++		return fmt.Errorf("collect and encode profile: %w", err)
++	}
++	return nil
++}
++
++func (s *service) trainTemplateProfile(ctx context.Context, sandboxID string, req *cubebox.RunCubeSandboxRequest, metadataDir, memoryPath string) error {
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	cb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, sandboxID)
++	if err != nil {
++		return err
++	}
++	first := cb.FirstContainer()
++	if first == nil || first.Container == nil {
++		return fmt.Errorf("template builder %s has no first container task", sandboxID)
++	}
++	ns := cb.Namespace
++	if ns == "" {
++		ns = namespaces.Default
++	}
++	ctx = namespaces.WithNamespace(ctx, ns)
++	task, err := first.Container.Task(ctx, nil)
++	if err != nil {
++		return fmt.Errorf("lookup template builder task: %w", err)
++	}
++
++	// The training restore replaces the VM in this shim just like a rollback.
++	// Keep old TaskExit events and node reconciliation from marking it dead.
++	setSandboxRollingBack(cb, true)
++	defer setSandboxRollingBack(cb, false)
++	restore := rollbackRestoreConfig{
++		SourceURL:    "file://" + filepath.Join(metadataDir, "snapshot"),
++		MemoryVolURL: memoryPath,
++	}
++	err = runTemplateProfile(ctx, restore, func(ctx context.Context, annotations map[string]string) error {
++		return task.Update(ctx, client.WithAnnotations(annotations))
++	}, func(ctx context.Context) error {
++		for _, c := range req.GetContainers() {
++			ci, err := cb.Get(c.GetId())
++			if err != nil {
++				return err
++			}
++			// The previous VM iteration owns the original ExitCh. Use the
++			// build deadline and the same readiness probe for the restored VM.
++			probeContainer := &cubeboxstore.Container{
++				IP:       ci.IP,
++				Metadata: cubeboxstore.Metadata{InstanceType: ci.InstanceType},
++			}
++			if err := s.cubeboxMgr.doProbe(ctx, c, probeContainer); err != nil {
++				return err
++			}
++		}
++		return nil
++	})
++	if err == nil {
++		resetSandboxStatusAfterRollback(cb)
++	}
++	return err
++}
+diff --git a/Cubelet/services/cubebox/template_profile_test.go b/Cubelet/services/cubebox/template_profile_test.go
+new file mode 100644
+index 00000000..49c15711
+--- /dev/null
++++ b/Cubelet/services/cubebox/template_profile_test.go
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package cubebox
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestTemplateProfileTransaction(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		failStep string
++		want     []string
++	}{
++		{name: "success", want: []string{"TrainTemplate", "probe", "FinishTemplateProfile"}},
++		{name: "restore failure", failStep: "TrainTemplate", want: []string{"TrainTemplate"}},
++		{name: "readiness failure", failStep: "probe", want: []string{"TrainTemplate", "probe"}},
++		{name: "capture failure", failStep: "FinishTemplateProfile", want: []string{"TrainTemplate", "probe", "FinishTemplateProfile"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			restore := rollbackRestoreConfig{
++				SourceURL:    "file:///metadata.tmp/snapshot",
++				MemoryVolURL: "/dev/mapper/template-memory",
++			}
++			var calls []string
++			boom := errors.New("injected error")
++			step := func(name string) error {
++				calls = append(calls, name)
++				if name == tc.failStep {
++					return boom
++				}
++				return nil
++			}
++			err := runTemplateProfile(context.Background(), restore, func(_ context.Context, annotations map[string]string) error {
++				action := annotations[shimUpdateActionAnnotation]
++				if action == "TrainTemplate" {
++					var payload map[string]string
++					require.NoError(t, json.Unmarshal([]byte(annotations[shimUpdateRollbackRestoreAnnotation]), &payload))
++					require.Equal(t, map[string]string{
++						"source_url":     restore.SourceURL,
++						"memory_vol_url": restore.MemoryVolURL,
++					}, payload)
++				}
++				return step(action)
++			}, func(context.Context) error { return step("probe") })
++			require.Equal(t, tc.want, calls)
++			if tc.failStep == "" {
++				require.NoError(t, err)
++			} else {
++				require.ErrorIs(t, err, boom)
++			}
++		})
++	}
++}
+diff --git a/hypervisor/hypervisor/src/cpu.rs b/hypervisor/hypervisor/src/cpu.rs
+index dbf32a48..39c73451 100644
+--- a/hypervisor/hypervisor/src/cpu.rs
++++ b/hypervisor/hypervisor/src/cpu.rs
+@@ -261,6 +261,14 @@ pub type Result<T> = anyhow::Result<T, HypervisorCpuError>;
+ /// Trait to represent a generic Vcpu
+ ///
+ pub trait Vcpu: Send + Sync {
++    #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++    fn prefault_batch(
++        &self,
++        _runs: &[crate::prefault::Run],
++    ) -> std::io::Result<crate::prefault::Batch> {
++        Err(std::io::ErrorKind::Unsupported.into())
++    }
++
+     ///
+     /// Returns the vCPU general purpose registers.
+     ///
+diff --git a/hypervisor/hypervisor/src/kvm/mod.rs b/hypervisor/hypervisor/src/kvm/mod.rs
+index fac32d21..54115097 100644
+--- a/hypervisor/hypervisor/src/kvm/mod.rs
++++ b/hypervisor/hypervisor/src/kvm/mod.rs
+@@ -31,7 +31,6 @@ use std::collections::HashMap;
+ use std::convert::TryInto;
+ #[cfg(target_arch = "x86_64")]
+ use std::fs::File;
+-#[cfg(target_arch = "x86_64")]
+ use std::os::unix::io::AsRawFd;
+ #[cfg(feature = "tdx")]
+ use std::os::unix::io::RawFd;
+@@ -391,6 +390,41 @@ impl KvmVm {
+ /// vm.set/get().unwrap()
+ ///
+ impl vm::Vm for KvmVm {
++    #[cfg(target_arch = "aarch64")]
++    fn prefault_profile(
++        &self,
++        base_gpa: u64,
++        pages: u32,
++        entries: Option<&mut [u8]>,
++    ) -> std::io::Result<()> {
++        let (op, data) = match entries {
++            None => (1, 0),
++            Some(entries) if entries.len() == pages as usize => (2, entries.as_mut_ptr() as u64),
++            Some(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
++        };
++        let request = crate::prefault::Profile {
++            base_gpa,
++            data,
++            pages,
++            op,
++            reserved: 0,
++        };
++        // SAFETY: the request matches the KVM UAPI and the output buffer, when
++        // present, is writable for exactly `pages` bytes throughout the call.
++        let ret = unsafe {
++            libc::ioctl(
++                self.fd.as_raw_fd(),
++                crate::prefault::PROFILE_IOCTL,
++                &request,
++            )
++        };
++        if ret < 0 {
++            Err(std::io::Error::last_os_error())
++        } else {
++            Ok(())
++        }
++    }
++
+     #[cfg(target_arch = "x86_64")]
+     ///
+     /// Sets the address of the one-page region in the VM's address space.
+@@ -1157,6 +1191,31 @@ pub struct KvmVcpu {
+ /// vcpu.get/set().unwrap()
+ ///
+ impl cpu::Vcpu for KvmVcpu {
++    #[cfg(target_arch = "aarch64")]
++    fn prefault_batch(
++        &self,
++        runs: &[crate::prefault::Run],
++    ) -> std::io::Result<crate::prefault::Batch> {
++        let nr_runs = u32::try_from(runs.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
++        let mut batch = crate::prefault::Batch {
++            runs: runs.as_ptr() as u64,
++            nr_runs,
++            ..Default::default()
++        };
++        let fd = self
++            .fd
++            .lock()
++            .map_err(|_| std::io::Error::other("KVM vCPU fd lock poisoned"))?;
++        // SAFETY: the live fd and batch are valid for the synchronous ioctl;
++        // `runs` points to `nr_runs` readable UAPI entries until it returns.
++        let ret = unsafe { libc::ioctl(fd.as_raw_fd(), crate::prefault::BATCH_IOCTL, &mut batch) };
++        if ret < 0 {
++            Err(std::io::Error::last_os_error())
++        } else {
++            Ok(batch)
++        }
++    }
++
+     #[cfg(target_arch = "x86_64")]
+     ///
+     /// Returns the vCPU general purpose registers.
+diff --git a/hypervisor/hypervisor/src/lib.rs b/hypervisor/hypervisor/src/lib.rs
+index b9c8e111..195ece67 100644
+--- a/hypervisor/hypervisor/src/lib.rs
++++ b/hypervisor/hypervisor/src/lib.rs
+@@ -47,6 +47,9 @@ mod vm;
+ /// CPU related module
+ mod cpu;
+ 
++#[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++pub mod prefault;
++
+ /// Device related module
+ mod device;
+ 
+diff --git a/hypervisor/hypervisor/src/prefault.rs b/hypervisor/hypervisor/src/prefault.rs
+new file mode 100644
+index 00000000..40e262fb
+--- /dev/null
++++ b/hypervisor/hypervisor/src/prefault.rs
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: Apache-2.0
++
++pub const BATCH_IOCTL: libc::c_ulong = 0xc020_aeda;
++pub const PROFILE_IOCTL: libc::c_ulong = 0x4018_aedb;
++
++// Keep the layout in sync with the ARM64 KVM UAPI used by the ioctl numbers.
++const _: [(); 16] = [(); std::mem::size_of::<Run>()];
++const _: [(); 32] = [(); std::mem::size_of::<Batch>()];
++const _: [(); 24] = [(); std::mem::size_of::<Profile>()];
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct Run {
++    pub gpa: u64,
++    pub pages: u32,
++    pub access: u16,
++    pub page_shift: u8,
++    pub reserved: u8,
++}
++
++#[repr(C)]
++#[derive(Default)]
++pub struct Batch {
++    pub runs: u64,
++    pub nr_runs: u32,
++    pub applied: u32,
++    pub skipped: u32,
++    pub first_error: i32,
++    pub flags: u64,
++}
++
++#[repr(C)]
++pub(crate) struct Profile {
++    pub base_gpa: u64,
++    pub data: u64,
++    pub pages: u32,
++    pub op: u16,
++    pub reserved: u16,
++}
+diff --git a/hypervisor/hypervisor/src/vm.rs b/hypervisor/hypervisor/src/vm.rs
+index cb52d54b..16eb2ad7 100644
+--- a/hypervisor/hypervisor/src/vm.rs
++++ b/hypervisor/hypervisor/src/vm.rs
+@@ -258,6 +258,16 @@ pub enum InterruptSourceConfig {
+ /// This crate provides a hypervisor-agnostic interfaces for Vm
+ ///
+ pub trait Vm: Send + Sync + Any {
++    #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++    fn prefault_profile(
++        &self,
++        _base_gpa: u64,
++        _pages: u32,
++        _entries: Option<&mut [u8]>,
++    ) -> std::io::Result<()> {
++        Err(std::io::ErrorKind::Unsupported.into())
++    }
++
+     #[cfg(target_arch = "x86_64")]
+     /// Sets the address of the one-page region in the VM's address space.
+     fn set_identity_map_address(&self, address: u64) -> Result<()>;
+diff --git a/hypervisor/vmm/src/api/mod.rs b/hypervisor/vmm/src/api/mod.rs
+index bd4529e6..9e0977fa 100644
+--- a/hypervisor/vmm/src/api/mod.rs
++++ b/hypervisor/vmm/src/api/mod.rs
+@@ -284,6 +284,9 @@ pub type ApiResponse = std::result::Result<ApiResponsePayload, ApiError>;
+ #[allow(clippy::large_enum_variant)]
+ #[derive(Debug)]
+ pub enum ApiRequest {
++    /// Finish the template build capture after the normal readiness probe.
++    #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++    VmPrefaultFinish,
+     /// Create the virtual machine. This request payload is a VM configuration
+     /// (VmConfig).
+     /// If the VMM API server could not create the VM, it will send a VmCreate
+diff --git a/hypervisor/vmm/src/config.rs b/hypervisor/vmm/src/config.rs
+index 169751e6..343cd485 100644
+--- a/hypervisor/vmm/src/config.rs
++++ b/hypervisor/vmm/src/config.rs
+@@ -2116,6 +2116,12 @@ pub struct RestoreConfig {
+     pub pmem: Option<Vec<PmemConfig>>,
+     #[serde(default)]
+     pub dirty_log: bool,
++    /// Host policy can opt into replay for an AppSnapshot restore.
++    #[serde(skip)]
++    pub prefault_profile: bool,
++    /// Capture only when the shim requests an internal template training restore.
++    #[serde(skip)]
++    pub prefault_capture: bool,
+     /// Optional existing memory blob path for reading memory range data from a
+     /// separate volume.
+     /// Accepts either an absolute path like `/dev/vdb` or a `file:///dev/vdb`
+@@ -2166,6 +2172,8 @@ impl RestoreConfig {
+             vsock: None,
+             pmem: None,
+             dirty_log,
++            prefault_profile: false,
++            prefault_capture: false,
+             memory_vol_url,
+         })
+     }
+diff --git a/hypervisor/vmm/src/cpu.rs b/hypervisor/vmm/src/cpu.rs
+index 0082fb9b..71f481d1 100644
+--- a/hypervisor/vmm/src/cpu.rs
++++ b/hypervisor/vmm/src/cpu.rs
+@@ -1229,6 +1229,11 @@ impl CpuManager {
+         self.activate_vcpus(self.boot_vcpus(), false, Some(paused))
+     }
+ 
++    #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++    pub(crate) fn prefault_vcpu(&self) -> Option<Arc<dyn hypervisor::Vcpu>> {
++        Some(self.vcpus.first()?.lock().ok()?.vcpu.clone())
++    }
++
+     pub fn start_restored_vcpus(&mut self) -> Result<()> {
+         self.activate_vcpus(self.vcpus.len() as u8, false, Some(true))
+             .map_err(|e| {
+diff --git a/hypervisor/vmm/src/lib.rs b/hypervisor/vmm/src/lib.rs
+index c14fed54..a96c3ea8 100644
+--- a/hypervisor/vmm/src/lib.rs
++++ b/hypervisor/vmm/src/lib.rs
+@@ -81,6 +81,8 @@ pub mod memory_manager;
+ pub mod migration;
+ pub mod pagemap_anon;
+ mod pci_segment;
++#[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++mod prefault;
+ pub mod seccomp_filters;
+ mod serial_manager;
+ mod sigwinch_listener;
+@@ -392,6 +394,8 @@ pub struct Vmm {
+     vm_debug_evt: EventFd,
+     version: String,
+     vm: Option<Vm>,
++    #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++    prefault_capture: Option<prefault::Capture>,
+     vm_config: Option<Arc<Mutex<VmConfig>>>,
+     seccomp_action: SeccompAction,
+     hypervisor: Arc<dyn hypervisor::Hypervisor>,
+@@ -527,6 +531,8 @@ impl Vmm {
+             vm_debug_evt,
+             version: vmm_version,
+             vm: None,
++            #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++            prefault_capture: None,
+             vm_config: None,
+             seccomp_action,
+             hypervisor,
+@@ -724,8 +730,24 @@ impl Vmm {
+ 
+         // Now we can restore the rest of the VM.
+         vm.restore(snapshot).map_err(VmError::Restore)?;
++        #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++        let capture = if restore_cfg.prefault_capture {
++            Some(
++                prefault::begin_capture(&vm, source_url)
++                    .map_err(|e| VmError::Restore(MigratableError::Restore(anyhow!(e))))?,
++            )
++        } else {
++            if restore_cfg.prefault_profile {
++                prefault::replay(&vm, source_url);
++            }
++            None
++        };
+         vm.resume().map_err(VmError::Resume)?;
+ 
++        #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++        {
++            self.prefault_capture = capture;
++        }
+         self.vm_config = Some(vm_config.clone());
+         self.vm = Some(vm);
+ 
+@@ -742,6 +764,10 @@ impl Vmm {
+     }
+ 
+     fn vm_shutdown(&mut self) -> result::Result<(), VmError> {
++        #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++        {
++            self.prefault_capture = None;
++        }
+         if let Some(ref mut vm) = self.vm.take() {
+             match vm.counters() {
+                 Ok(info) => {
+@@ -758,6 +784,10 @@ impl Vmm {
+     }
+ 
+     fn vm_reboot(&mut self) -> result::Result<(), VmError> {
++        #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++        {
++            self.prefault_capture = None;
++        }
+         // First we stop the current VM
+         let (config, serial_pty, console_pty, console_resize_pipe) =
+             if let Some(mut vm) = self.vm.take() {
+@@ -1993,6 +2023,22 @@ impl Vmm {
+ 
+                                     res_sender.send(response).map_err(Error::ApiResponseSend)?;
+                                 }
++                                #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++                                ApiRequest::VmPrefaultFinish => {
++                                    let response = self
++                                        .prefault_capture
++                                        .take()
++                                        .ok_or(ApiError::VmNotCreated)
++                                        .and_then(|capture| {
++                                            capture.finish().map_err(|e| {
++                                                ApiError::VmRestore(VmError::Restore(
++                                                    MigratableError::Restore(anyhow!(e)),
++                                                ))
++                                            })
++                                        })
++                                        .map(|_| ApiResponsePayload::Empty);
++                                    res_sender.send(response).map_err(Error::ApiResponseSend)?;
++                                }
+                                 ApiRequest::VmRestore(restore_data) => {
+                                     let response = self
+                                         .vm_restore(restore_data.as_ref().clone())
+diff --git a/hypervisor/vmm/src/prefault.rs b/hypervisor/vmm/src/prefault.rs
+new file mode 100644
+index 00000000..a345a007
+--- /dev/null
++++ b/hypervisor/vmm/src/prefault.rs
+@@ -0,0 +1,311 @@
++// SPDX-License-Identifier: Apache-2.0
++
++use std::fs::{self, File};
++use std::io::{self, Read, Write};
++use std::os::unix::fs::OpenOptionsExt;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::Instant;
++
++use hypervisor::prefault::Run;
++
++use crate::vm::Vm;
++
++const PAGE_SHIFT: u8 = 12;
++const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
++const MAX_PAGES: u32 = 1 << 21;
++const MAX_RUNS: usize = 1 << 16;
++const MAGIC: &[u8; 8] = b"CUBEPF02";
++const SAMPLE_MAGIC: &[u8; 8] = b"CUBEPF01";
++const FOOTPRINT: &str = "prefault-v2.bin";
++const SAMPLE: &str = "prefault.sample";
++
++fn create_private(path: &Path) -> io::Result<File> {
++    fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(path)
++}
++
++fn invalid() -> io::Error {
++    io::Error::new(
++        io::ErrorKind::InvalidData,
++        "invalid template prefault metadata",
++    )
++}
++
++fn read_bounded(path: &Path, max: usize) -> io::Result<Vec<u8>> {
++    let mut data = Vec::new();
++    let file = fs::OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)?;
++    if !file.metadata()?.is_file() {
++        return Err(invalid());
++    }
++    file.take((max + 1) as u64).read_to_end(&mut data)?;
++    if data.len() > max {
++        return Err(invalid());
++    }
++    Ok(data)
++}
++
++fn as_array<const N: usize>(bytes: &[u8]) -> io::Result<[u8; N]> {
++    bytes.try_into().map_err(|_| invalid())
++}
++
++fn decode_runs(buf: &[u8], memory: (u64, u64)) -> io::Result<Vec<Run>> {
++    if buf.len() < 32 || &buf[..8] != MAGIC {
++        return Err(invalid());
++    }
++    let base = u64::from_le_bytes(as_array(&buf[8..16])?);
++    let pages = u32::from_le_bytes(as_array(&buf[16..20])?);
++    let shift = u32::from_le_bytes(as_array(&buf[20..24])?);
++    let nr = u32::from_le_bytes(as_array(&buf[24..28])?) as usize;
++    if (base, u64::from(pages) << PAGE_SHIFT) != memory
++        || shift != u32::from(PAGE_SHIFT)
++        || buf[28..32] != [0; 4]
++        || pages == 0
++        || pages > MAX_PAGES
++        || nr == 0
++        || nr > MAX_RUNS
++        || buf.len() != 32 + nr * 16
++    {
++        return Err(invalid());
++    }
++
++    let mut runs = Vec::with_capacity(nr);
++    let mut previous_end = base;
++    let limit = base.checked_add(memory.1).ok_or_else(invalid)?;
++    for entry in buf[32..].chunks_exact(16) {
++        let run = Run {
++            gpa: u64::from_le_bytes(as_array(&entry[..8])?),
++            pages: u32::from_le_bytes(as_array(&entry[8..12])?),
++            access: u16::from_le_bytes(as_array(&entry[12..14])?),
++            page_shift: entry[14],
++            reserved: entry[15],
++        };
++        let end = run
++            .gpa
++            .checked_add(u64::from(run.pages) << PAGE_SHIFT)
++            .ok_or_else(invalid)?;
++        if run.gpa < previous_end
++            || run.gpa & (PAGE_SIZE - 1) != 0
++            || end > limit
++            || run.pages == 0
++            || run.access == 0
++            || run.access & !7 != 0
++            || run.page_shift != PAGE_SHIFT
++            || run.reserved != 0
++        {
++            return Err(invalid());
++        }
++        previous_end = end;
++        runs.push(run);
++    }
++    Ok(runs)
++}
++
++fn encode_runs(entries: &[u8], base: u64) -> io::Result<Vec<u8>> {
++    if entries.len() > MAX_PAGES as usize
++        || base & (PAGE_SIZE - 1) != 0
++        || base
++            .checked_add((entries.len() as u64) << PAGE_SHIFT)
++            .is_none()
++    {
++        return Err(invalid());
++    }
++    let mut runs: Vec<Run> = Vec::new();
++    for (index, &entry) in entries.iter().enumerate() {
++        let access = u16::from(entry & 7);
++        if access == 0 {
++            continue;
++        }
++        let shift = entry >> 3;
++        if shift != PAGE_SHIFT {
++            return Err(invalid());
++        }
++        let gpa = base
++            .checked_add((index as u64) << PAGE_SHIFT)
++            .ok_or_else(invalid)?;
++        if let Some(last) = runs.last_mut() {
++            let last_end = last.gpa + (u64::from(last.pages) << PAGE_SHIFT);
++            if last_end == gpa && last.access == access && last.page_shift == shift {
++                last.pages += 1;
++                continue;
++            }
++        }
++        if runs.len() == MAX_RUNS {
++            return Err(invalid());
++        }
++        runs.push(Run {
++            gpa,
++            pages: 1,
++            access,
++            page_shift: shift,
++            reserved: 0,
++        });
++    }
++    if runs.is_empty() {
++        return Err(io::Error::new(
++            io::ErrorKind::NotFound,
++            "no guest faults captured",
++        ));
++    }
++
++    let mut buf = Vec::with_capacity(32 + runs.len() * 16);
++    buf.extend_from_slice(MAGIC);
++    buf.extend_from_slice(&base.to_le_bytes());
++    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
++    buf.extend_from_slice(&u32::from(PAGE_SHIFT).to_le_bytes());
++    buf.extend_from_slice(&(runs.len() as u32).to_le_bytes());
++    buf.extend_from_slice(&[0; 4]);
++    for run in runs {
++        buf.extend_from_slice(&run.gpa.to_le_bytes());
++        buf.extend_from_slice(&run.pages.to_le_bytes());
++        buf.extend_from_slice(&run.access.to_le_bytes());
++        buf.push(run.page_shift);
++        buf.push(run.reserved);
++    }
++    Ok(buf)
++}
++
++fn apply(vm: &Vm, runs: &[Run]) -> io::Result<(u32, u32, i32)> {
++    let vcpu = vm.prefault_vcpu().ok_or_else(invalid)?;
++    let batch = vcpu.prefault_batch(runs)?;
++    Ok((batch.applied, batch.skipped, batch.first_error))
++}
++
++pub(crate) struct Capture {
++    vm: Arc<dyn hypervisor::Vm>,
++    path: PathBuf,
++    base: u64,
++    pages: u32,
++}
++
++impl Capture {
++    pub(crate) fn finish(self) -> io::Result<()> {
++        let mut entries = vec![0u8; self.pages as usize];
++        self.vm
++            .prefault_profile(self.base, self.pages, Some(&mut entries))?;
++        let profile = encode_runs(&entries, self.base)?;
++        let staged = self.path.join("prefault.sample.new");
++        let mut file = create_private(&staged)?;
++        file.write_all(SAMPLE_MAGIC)?;
++        file.write_all(&self.base.to_le_bytes())?;
++        file.write_all(&self.pages.to_le_bytes())?;
++        file.write_all(&u32::from(PAGE_SHIFT).to_le_bytes())?;
++        file.write_all(&entries)?;
++        file.sync_all()?;
++        drop(file);
++        fs::rename(staged, self.path.join(SAMPLE))?;
++
++        let staged = self.path.join("prefault-v2.bin.new");
++        let mut file = create_private(&staged)?;
++        file.write_all(&profile)?;
++        file.sync_all()?;
++        drop(file);
++        fs::rename(staged, self.path.join(FOOTPRINT))?;
++        Ok(())
++    }
++}
++
++/// Called only by the template build restore, before any vCPU is resumed.
++/// The output directory is owned by the build and is not a host-global path.
++pub(crate) fn begin_capture(vm: &Vm, url: &str) -> io::Result<Capture> {
++    if !supported_page_size() {
++        return Err(io::Error::new(
++            io::ErrorKind::Unsupported,
++            "template profiling requires 4 KiB host pages",
++        ));
++    }
++    let path = crate::migration::url_to_path(url).map_err(|_| invalid())?;
++    let memory = vm.prefault_ram().ok_or_else(invalid)?;
++    let pages = u32::try_from(memory.1 >> PAGE_SHIFT).map_err(|_| invalid())?;
++    if pages == 0
++        || pages > MAX_PAGES
++        || (memory.0 | memory.1) & (PAGE_SIZE - 1) != 0
++        || memory.0.checked_add(memory.1).is_none()
++    {
++        return Err(invalid());
++    }
++    let capture = Capture {
++        vm: vm.prefault_vm(),
++        path,
++        base: memory.0,
++        pages,
++    };
++    capture
++        .vm
++        .prefault_profile(capture.base, capture.pages, None)?;
++    Ok(capture)
++}
++
++fn supported_page_size() -> bool {
++    // SAFETY: sysconf takes no pointer argument for _SC_PAGESIZE.
++    unsafe { libc::sysconf(libc::_SC_PAGESIZE) == PAGE_SIZE as libc::c_long }
++}
++
++pub(crate) fn replay(vm: &Vm, url: &str) {
++    if !supported_page_size() {
++        return;
++    }
++    let Ok(path) = crate::migration::url_to_path(url) else {
++        return;
++    };
++    let Some(memory) = vm.prefault_ram() else {
++        return;
++    };
++    let start = Instant::now();
++    let data = match read_bounded(&path.join(FOOTPRINT), 32 + MAX_RUNS * 16) {
++        Ok(data) => data,
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
++        Err(e) => {
++            warn!("cannot read template prefault metadata: {}", e);
++            return;
++        }
++    };
++    match decode_runs(&data, memory).and_then(|runs| apply(vm, &runs)) {
++        Ok((applied, skipped, error)) => info!(
++            "template prefault mode={} applied={} skipped={} first_error={} usec={}",
++            "single",
++            applied,
++            skipped,
++            error,
++            start.elapsed().as_micros()
++        ),
++        Err(e) => warn!("template prefault fell back to demand paging: {}", e),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn profile_roundtrip_preserves_sparse_rwx_and_merges_only_equal_neighbors() {
++        let entries = [100, 100, 0, 101, 102, 103];
++        let data = encode_runs(&entries, 0x40000000).unwrap();
++        let runs = decode_runs(&data, (0x40000000, 6 * PAGE_SIZE)).unwrap();
++        assert_eq!(runs.len(), 4);
++        assert_eq!(runs[0].pages, 2);
++        assert_eq!(
++            runs.iter().map(|r| r.access).collect::<Vec<_>>(),
++            [4, 5, 6, 7]
++        );
++        assert_eq!(runs[1].gpa, 0x40003000);
++    }
++    #[test]
++    fn profile_rejects_wrong_ram_overlap_and_corrupt_permissions() {
++        let data = encode_runs(&[100, 0, 101], 0x40000000).unwrap();
++        assert!(decode_runs(&data, (0x40001000, 3 * PAGE_SIZE)).is_err());
++        let mut overlap = data.clone();
++        overlap[48..56].copy_from_slice(&0x40000000u64.to_le_bytes());
++        assert!(decode_runs(&overlap, (0x40000000, 3 * PAGE_SIZE)).is_err());
++        let mut bad = data;
++        bad[44..46].copy_from_slice(&8u16.to_le_bytes());
++        assert!(decode_runs(&bad, (0x40000000, 3 * PAGE_SIZE)).is_err());
++        assert!(encode_runs(&[0, 0], 0x40000000).is_err());
++        assert!(encode_runs(&[108], 0x40000000).is_err());
++    }
++}
+diff --git a/hypervisor/vmm/src/seccomp_filters.rs b/hypervisor/vmm/src/seccomp_filters.rs
+index 9509f3ac..d3f56a14 100644
+--- a/hypervisor/vmm/src/seccomp_filters.rs
++++ b/hypervisor/vmm/src/seccomp_filters.rs
+@@ -238,6 +238,20 @@ fn create_vmm_ioctl_seccomp_rule_common_kvm() -> Result<Vec<SeccompRule>, Backen
+         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_REGS)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_USER_MEMORY_REGION,)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_VCPU_EVENTS,)?],
++        #[cfg(target_arch = "aarch64")]
++        and![Cond::new(
++            1,
++            ArgLen::Dword,
++            Eq,
++            hypervisor::prefault::BATCH_IOCTL as u64
++        )?],
++        #[cfg(target_arch = "aarch64")]
++        and![Cond::new(
++            1,
++            ArgLen::Dword,
++            Eq,
++            hypervisor::prefault::PROFILE_IOCTL as u64
++        )?],
+     ])
+ }
+ 
+diff --git a/hypervisor/vmm/src/vm.rs b/hypervisor/vmm/src/vm.rs
+index c4c43420..7e695380 100644
+--- a/hypervisor/vmm/src/vm.rs
++++ b/hypervisor/vmm/src/vm.rs
+@@ -503,6 +503,28 @@ pub struct Vm {
+ }
+ 
+ impl Vm {
++    #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++    pub(crate) fn prefault_vcpu(&self) -> Option<Arc<dyn hypervisor::Vcpu>> {
++        self.cpu_manager.lock().ok()?.prefault_vcpu()
++    }
++
++    #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++    pub(crate) fn prefault_vm(&self) -> Arc<dyn hypervisor::Vm> {
++        self.vm.clone()
++    }
++
++    #[cfg(all(feature = "kvm", target_arch = "aarch64"))]
++    pub(crate) fn prefault_ram(&self) -> Option<(u64, u64)> {
++        use vm_memory::{Address, GuestMemoryRegion};
++        self.memory_manager
++            .lock()
++            .ok()?
++            .boot_guest_memory()
++            .iter()
++            .max_by_key(|region| region.len())
++            .map(|region| (region.start_addr().raw_value(), region.len()))
++    }
++
+     pub const HANDLED_SIGNALS: [i32; 1] = [SIGWINCH];
+ 
+     #[allow(clippy::too_many_arguments)]
+-- 
+2.50.1 (Apple Git-155)
+

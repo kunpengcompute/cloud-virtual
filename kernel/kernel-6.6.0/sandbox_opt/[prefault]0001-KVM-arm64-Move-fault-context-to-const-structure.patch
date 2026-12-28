@@ -1,0 +1,99 @@
+From 6453569a8aa74181155976ea490fe4976d206576 Mon Sep 17 00:00:00 2001
+From: Marc Zyngier <maz@kernel.org>
+Date: Sat, 21 Nov 2026 10:55:29 +0800
+Subject: [PATCH 01/20] KVM: arm64: Move fault context to const structure
+
+mainline inclusion
+from mainline-v7.1-rc1
+commit c6f4d84643498bc855e2f6719a3233ded0e2dc63
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10374
+CVE: NA
+
+Reference: https://github.com/torvalds/linux/commit/c6f4d84643498bc855e2f6719a3233ded0e2dc63
+
+--------------------------------
+
+commit c6f4d84643498bc855e2f6719a3233ded0e2dc63 upstream
+
+In order to make it clearer what gets updated or not during fault
+handling, move a set of information that losely represents the
+fault context.
+
+This gets populated early, from handle_mem_abort(), and gets passed
+along as a const pointer. user_mem_abort()'s signature is majorly
+improved in doing so, and kvm_s2_fault loses a bunch of fields.
+
+gmem_abort() will get a similar treatment down the line.
+
+[Backport note] Adapted for OLK-6.6:
+- Only the kvm_s2_fault_desc structure and the user_mem_abort()
+  signature change are backported. The upstream commit also introduces
+  struct kvm_s2_fault and splits user_mem_abort() into helpers, but
+  OLK-6.6's user_mem_abort() carries vendor-specific handling, so that
+  split is intentionally omitted.
+- The struct kvm_s1_trans *result argument is kept as a separate
+  parameter and is not part of kvm_s2_fault_desc. PVM-specific data
+  structures and control flow are not restructured by this series.
+- fault_status, shadow_seq and walk_seq are OLK-6.6-specific and are
+  kept as separate arguments, so user_mem_abort() drops from 8 to 5
+  parameters (6 once kvm_s2_fault_result is added by a later patch).
+- This is a pure prerequisite cleanup and has no functional change.
+
+Additional backport notes (OLK-6.6 branch):
+- Adapted for OLK-6.6: struct kvm_s2_fault_desc is introduced without the
+  PVM-specific result/shadow_seq/walk_seq parameters, so user_mem_abort()
+  takes only (s2fd, fault_status).
+
+Tested-by: Fuad Tabba <tabba@google.com>
+Reviewed-by: Fuad Tabba <tabba@google.com>
+Reviewed-by: Suzuki K Poulose <suzuki.poulose@arm.com>
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+Signed-off-by: Yanan Wang <wangyanan55@huawei.com>
+---
+ arch/arm64/kvm/mmu.c | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index 0b6c4f7..346722b 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1517,10 +1517,20 @@ static int realm_map_ipa(struct kvm *kvm, phys_addr_t ipa,
+ 	return realm_map_protected(realm, ipa, pfn, map_size, memcache);
+ }
+ 
+-static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
+-			  struct kvm_memory_slot *memslot, unsigned long hva,
++struct kvm_s2_fault_desc {
++	struct kvm_vcpu		*vcpu;
++	phys_addr_t		fault_ipa;
++	struct kvm_memory_slot	*memslot;
++	unsigned long		hva;
++};
++
++static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 			  unsigned long fault_status)
+ {
++	struct kvm_vcpu *vcpu = s2fd->vcpu;
++	phys_addr_t fault_ipa = s2fd->fault_ipa;
++	struct kvm_memory_slot *memslot = s2fd->memslot;
++	unsigned long hva = s2fd->hva;
+ 	int ret = 0;
+ 	bool write_fault, writable, force_pte = false;
+ 	bool exec_fault, mte_allowed;
+@@ -1942,7 +1952,14 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 		goto out_unlock;
+ 	}
+ 
+-	ret = user_mem_abort(vcpu, fault_ipa, memslot, hva, fault_status);
++	const struct kvm_s2_fault_desc s2fd = {
++		.vcpu		= vcpu,
++		.fault_ipa	= fault_ipa,
++		.memslot	= memslot,
++		.hva		= hva,
++	};
++
++	ret = user_mem_abort(&s2fd, fault_status);
+ 	if (ret == 0)
+ 		ret = 1;
+ out:

@@ -1,0 +1,242 @@
+From 24c8d2ce71397e9dddfb9a5517e35c1de70ff6b5 Mon Sep 17 00:00:00 2001
+From: Yanan Wang <wangyanan55@huawei.com>
+Date: Thu, 26 Nov 2026 10:03:08 +0800
+Subject: [PATCH 19/20] KVM: selftests: cover access profiles and batch replay
+
+Exercise read-only access, private file-backed CoW, execute and combined
+permissions, existing-mapping upgrades and profile capture.
+
+Reject nonzero batch flags and verify that guest writes leave the original
+backing file unchanged.
+
+Cloud Virtual adaptation of 87c8dc48241288e332025b245025265d8c977c27:
+Cover an unmapped page followed by valid RAM within the same run.
+Check reserved fields, access masks, host granularity, duplicate START
+and a mismatched STOP. Skip unsupported host and guest combinations.
+
+Autonomously-by: Codex:GPT-6
+---
+ tools/testing/selftests/kvm/Makefile          |   1 +
+ .../kvm/aarch64/prefault_access_test.c        | 201 ++++++++++++++++++
+ 2 files changed, 202 insertions(+)
+ create mode 100644 tools/testing/selftests/kvm/aarch64/prefault_access_test.c
+
+diff --git a/tools/testing/selftests/kvm/Makefile b/tools/testing/selftests/kvm/Makefile
+index 797d79b..c65994a 100644
+--- a/tools/testing/selftests/kvm/Makefile
++++ b/tools/testing/selftests/kvm/Makefile
+@@ -150,6 +150,7 @@ TEST_GEN_PROGS_aarch64 += aarch64/arch_timer
+ TEST_GEN_PROGS_aarch64 += aarch64/debug-exceptions
+ TEST_GEN_PROGS_aarch64 += aarch64/hypercalls
+ TEST_GEN_PROGS_aarch64 += aarch64/page_fault_test
++TEST_GEN_PROGS_aarch64 += aarch64/prefault_access_test
+ TEST_GEN_PROGS_aarch64 += aarch64/psci_test
+ TEST_GEN_PROGS_aarch64 += aarch64/smccc_filter
+ TEST_GEN_PROGS_aarch64 += aarch64/vcpu_width_config
+diff --git a/tools/testing/selftests/kvm/aarch64/prefault_access_test.c b/tools/testing/selftests/kvm/aarch64/prefault_access_test.c
+new file mode 100644
+index 0000000..c5a7c10
+--- /dev/null
++++ b/tools/testing/selftests/kvm/aarch64/prefault_access_test.c
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#define _GNU_SOURCE
++#include <linux/memfd.h>
++#include <linux/sizes.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#include "kvm_util.h"
++#include "processor.h"
++#include "test_util.h"
++#include "ucall_common.h"
++
++#define ACCESS_SLOT	10
++#define ACCESS_GPA	SZ_1G
++#define ACCESS_PAGES	4
++
++static void guest_code(u64 base, u64 page)
++{
++	volatile u64 *ro = (void *)base;
++	volatile u64 *rw = (void *)(base + page);
++	u64 (*exec)(void) = (void *)(base + 2 * page);
++	u64 (*wx_exec)(void) = (void *)(base + 3 * page);
++	volatile u64 *wx_data = (void *)(base + 3 * page + 8);
++
++	GUEST_ASSERT_EQ(*ro, 13);
++	GUEST_ASSERT_EQ(*rw, 13);
++	*rw = 71;
++	GUEST_ASSERT_EQ(*rw, 71);
++	GUEST_ASSERT_EQ(exec(), 42);
++	*wx_data = 99;
++	GUEST_ASSERT_EQ(*wx_data, 99);
++	GUEST_ASSERT_EQ(wx_exec(), 42);
++	GUEST_DONE();
++}
++
++static void test_access(bool prefault)
++{
++	struct kvm_arm_prefault_run runs[ACCESS_PAGES] = {};
++	struct kvm_arm_prefault_batch batch = {
++		.runs = (uintptr_t)runs,
++		.nr_runs = ACCESS_PAGES,
++	};
++	struct kvm_arm_prefault_profile request = {
++		.base_gpa = ACCESS_GPA,
++		.pages = ACCESS_PAGES,
++	};
++	unsigned char captured[ACCESS_PAGES] = {};
++	const u32 code[] = { 0xd2800540, 0xd65f03c0 }; /* mov x0, #42; ret */
++	const u16 access[] = {
++		KVM_ARM_PRE_FAULT_READ,
++		KVM_ARM_PRE_FAULT_WRITE,
++		KVM_ARM_PRE_FAULT_EXEC,
++		KVM_ARM_PRE_FAULT_READ | KVM_ARM_PRE_FAULT_WRITE |
++		KVM_ARM_PRE_FAULT_EXEC,
++	};
++	const u64 original = 13;
++	struct kvm_vcpu *vcpu;
++	struct kvm_vm *vm = vm_create_with_one_vcpu(&vcpu, guest_code);
++	u64 observed = 0;
++	void *hva;
++	int fd, i;
++
++	TEST_REQUIRE(vm->page_size == getpagesize());
++	fd = syscall(SYS_memfd_create, "prefault-cow", MFD_CLOEXEC);
++	TEST_ASSERT(fd >= 0, "memfd_create");
++	TEST_ASSERT(!ftruncate(fd, ACCESS_PAGES * vm->page_size), "ftruncate");
++	TEST_ASSERT_EQ(pwrite(fd, &original, sizeof(original), 0), sizeof(original));
++	TEST_ASSERT_EQ(pwrite(fd, &original, sizeof(original), vm->page_size),
++		       sizeof(original));
++	TEST_ASSERT_EQ(pwrite(fd, code, sizeof(code), 2 * vm->page_size), sizeof(code));
++	TEST_ASSERT_EQ(pwrite(fd, code, sizeof(code), 3 * vm->page_size), sizeof(code));
++
++	vm_userspace_mem_region_add(vm, VM_MEM_SRC_ANONYMOUS, ACCESS_GPA,
++				    ACCESS_SLOT, ACCESS_PAGES, 0);
++	hva = addr_gpa2hva(vm, ACCESS_GPA);
++	TEST_ASSERT(mmap(hva, ACCESS_PAGES * vm->page_size, PROT_READ | PROT_WRITE,
++			 MAP_FIXED | MAP_PRIVATE, fd, 0) == hva, "map private");
++	virt_map(vm, ACCESS_GPA, ACCESS_GPA, ACCESS_PAGES);
++	vcpu_args_set(vcpu, 2, (u64)ACCESS_GPA, vm->page_size);
++
++	if (prefault) {
++		struct kvm_pre_fault_memory ro = {
++			.gpa = ACCESS_GPA,
++			.size = vm->page_size,
++			.flags = KVM_ARM_PRE_FAULT_READ,
++		};
++
++		for (i = 0; i < ACCESS_PAGES; i++) {
++			runs[i].gpa = ACCESS_GPA + i * vm->page_size;
++			runs[i].pages = 1;
++			runs[i].access = access[i];
++			runs[i].page_shift = vm->page_shift;
++		}
++		ro.flags |= 1ULL << 63;
++		TEST_ASSERT_EQ(__vcpu_ioctl(vcpu, KVM_PRE_FAULT_MEMORY, &ro), -1);
++		TEST_ASSERT_EQ(errno, EINVAL);
++		ro.flags = KVM_ARM_PRE_FAULT_READ;
++		ro.padding[4] = 1;
++		TEST_ASSERT_EQ(__vcpu_ioctl(vcpu, KVM_PRE_FAULT_MEMORY, &ro), -1);
++		TEST_ASSERT_EQ(errno, EINVAL);
++		ro.padding[4] = 0;
++
++		/* Reject invalid runs and unsupported flags before mapping. */
++		runs[1].reserved = 1;
++		TEST_ASSERT_EQ(__vcpu_ioctl(vcpu, KVM_ARM_VCPU_PREFAULT_BATCH, &batch), -1);
++		TEST_ASSERT_EQ(errno, EINVAL);
++		runs[1].reserved = 0;
++		runs[1].access |= 8;
++		TEST_ASSERT_EQ(__vcpu_ioctl(vcpu, KVM_ARM_VCPU_PREFAULT_BATCH, &batch), -1);
++		TEST_ASSERT_EQ(errno, EINVAL);
++		runs[1].access = access[1];
++		runs[1].page_shift++;
++		TEST_ASSERT_EQ(__vcpu_ioctl(vcpu, KVM_ARM_VCPU_PREFAULT_BATCH, &batch), -1);
++		TEST_ASSERT_EQ(errno, EINVAL);
++		runs[1].page_shift--;
++		batch.flags = 1;
++		TEST_ASSERT_EQ(__vcpu_ioctl(vcpu, KVM_ARM_VCPU_PREFAULT_BATCH, &batch), -1);
++		TEST_ASSERT_EQ(errno, EINVAL);
++		batch.flags = 0;
++
++		/* A hole must skip one page, then resume within the same run. */
++		runs[0].gpa -= vm->page_size;
++		runs[0].pages++;
++		vcpu_ioctl(vcpu, KVM_ARM_VCPU_PREFAULT_BATCH, &batch);
++		TEST_ASSERT_EQ(batch.applied, ACCESS_PAGES);
++		TEST_ASSERT_EQ(batch.skipped, 1);
++		TEST_ASSERT_EQ(batch.first_error, -ENOENT);
++		runs[0].gpa = ACCESS_GPA;
++		runs[0].pages = 1;
++
++		/* Cover the legacy range entry point on an existing read mapping. */
++		vcpu_ioctl(vcpu, KVM_PRE_FAULT_MEMORY, &ro);
++		TEST_ASSERT_EQ(ro.size, 0);
++
++		runs[0].access = KVM_ARM_PRE_FAULT_WRITE;
++		batch.nr_runs = 1;
++		vcpu_ioctl(vcpu, KVM_ARM_VCPU_PREFAULT_BATCH, &batch);
++		TEST_ASSERT_EQ(batch.applied, 1);
++		TEST_ASSERT_EQ(batch.skipped, 0);
++		TEST_ASSERT_EQ(batch.first_error, 0);
++
++		runs[0].access |= KVM_ARM_PRE_FAULT_EXEC;
++		TEST_ASSERT_EQ(__vcpu_ioctl(vcpu, KVM_ARM_VCPU_PREFAULT_BATCH, &batch), 0);
++		TEST_ASSERT_EQ(batch.applied, 1);
++		TEST_ASSERT_EQ(batch.skipped, 0);
++		TEST_ASSERT_EQ(batch.first_error, 0);
++	}
++
++	request.op = KVM_ARM_PRE_FAULT_PROFILE_START;
++	request.reserved = 1;
++	TEST_ASSERT_EQ(__vm_ioctl(vm, KVM_ARM_VM_PREFAULT_PROFILE, &request), -1);
++	TEST_ASSERT_EQ(errno, EINVAL);
++	request.reserved = 0;
++	request.data = (uintptr_t)captured;
++	TEST_ASSERT_EQ(__vm_ioctl(vm, KVM_ARM_VM_PREFAULT_PROFILE, &request), -1);
++	TEST_ASSERT_EQ(errno, EINVAL);
++	request.data = 0;
++	vm_ioctl(vm, KVM_ARM_VM_PREFAULT_PROFILE, &request);
++	TEST_ASSERT_EQ(__vm_ioctl(vm, KVM_ARM_VM_PREFAULT_PROFILE, &request), -1);
++	TEST_ASSERT_EQ(errno, EBUSY);
++	vcpu_run(vcpu);
++	TEST_ASSERT_EQ(get_ucall(vcpu, NULL), UCALL_DONE);
++
++	request.op = KVM_ARM_PRE_FAULT_PROFILE_STOP;
++	request.data = (uintptr_t)captured;
++	request.pages--;
++	TEST_ASSERT_EQ(__vm_ioctl(vm, KVM_ARM_VM_PREFAULT_PROFILE, &request), -1);
++	TEST_ASSERT_EQ(errno, EINVAL);
++	request.pages++;
++	vm_ioctl(vm, KVM_ARM_VM_PREFAULT_PROFILE, &request);
++	for (i = 0; i < ACCESS_PAGES; i++) {
++		if (prefault) {
++			TEST_ASSERT_EQ(captured[i], 0);
++		} else {
++			TEST_ASSERT_EQ(captured[i] >> 3, vm->page_shift);
++			TEST_ASSERT_EQ(captured[i] & KVM_ARM_PRE_FAULT_ACCESS_MASK,
++				       access[i] | KVM_ARM_PRE_FAULT_READ);
++		}
++	}
++
++	TEST_ASSERT_EQ(*(u64 *)(hva + vm->page_size), 71);
++	TEST_ASSERT_EQ(pread(fd, &observed, sizeof(observed), vm->page_size),
++		       sizeof(observed));
++	TEST_ASSERT_EQ(observed, original);
++	TEST_ASSERT_EQ(pread(fd, &observed, sizeof(observed), 3 * vm->page_size + 8),
++		       sizeof(observed));
++	TEST_ASSERT_EQ(observed, 0);
++	close(fd);
++	kvm_vm_free(vm);
++	pr_info("%s: read, CoW write and execute passed\n",
++		prefault ? "prefaulted" : "profiling");
++}
++
++int main(void)
++{
++	TEST_REQUIRE(kvm_check_cap(KVM_CAP_PRE_FAULT_MEMORY));
++	test_access(false);
++	test_access(true);
++	return 0;
++}

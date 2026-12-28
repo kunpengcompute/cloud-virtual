@@ -1,0 +1,114 @@
+From 2bfc6acfae25067a9337630e4ccb772ef7b55366 Mon Sep 17 00:00:00 2001
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Tue, 24 Nov 2026 15:59:27 +0800
+Subject: [PATCH 06/20] KVM: arm64: Propagate and use mmu in s2fd when handling
+ guest aborts
+
+ aborts
+
+mainline inclusion
+from mainline-v7.4-rc1
+commit b477bcdfa0342145084948a079b606e058066d80
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10374
+CVE: NA
+
+Reference: https://github.com/torvalds/linux/commit/b477bcdfa0342145084948a079b606e058066d80
+
+--------------------------------
+
+commit b477bcdfa0342145084948a079b606e058066d80 upstream
+
+kvm_handle_guest_abort() establishes a kvm_s2_fault_desc data structure,
+s2fd, to store and propagate state to either pkvm_mem_abort(), gmem_abort()
+or user_mem_abort() handlers.
+
+Each of these, however, examines the state of the stage 2 MMU via
+vcpu->arch.hw_mmu.
+
+Introduce an s2fd->mmu field to abstract this and propagate it to callers.
+
+Similar to adding the esr field, this allows injection of synthetic faults
+with the ultimate intention of implementing stage 2 page table
+pre-faulting.
+
+No functional change intended.
+
+[Backport note] Adapted for OLK-6.6:
+- The stage-2 MMU is propagated through the s2fd->mmu field added by
+  this patch.
+- kvm_handle_guest_abort() caches vcpu->arch.hw_mmu in a local mmu
+  variable and uses it for the IPA-limit check and the canonical
+  page-table selection, matching the upstream intent.
+- The PVM shadow-stage-1 page-table selection is left unchanged.
+
+Additional backport notes (OLK-6.6 branch):
+- OLK-6.6 has no 'mmu' local in kvm_handle_guest_abort(), so one is
+  introduced from vcpu->arch.hw_mmu and used for the ia_bits check and for
+  s2fd.mmu.
+
+Reviewed-by: Oliver Upton <oupton@kernel.org>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Reviewed-by: Fuad Tabba <fuad.tabba@linux.dev>
+Tested-by: Fuad Tabba <fuad.tabba@linux.dev>
+Link: https://patch.msgid.link/20260923-kvm-arm-prefault-v4-5-d4b0b4dfa8c3@kernel.org
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+Signed-off-by: Yanan Wang <wangyanan55@huawei.com>
+---
+ arch/arm64/kvm/mmu.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index cf47345..3d43a36 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1523,6 +1523,7 @@ struct kvm_s2_fault_desc {
+ 	struct kvm_memory_slot	*memslot;
+ 	unsigned long		hva;
+ 	unsigned long		esr;
++	struct kvm_s2_mmu	*mmu;
+ };
+ 
+ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+@@ -1533,6 +1534,7 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	struct kvm_memory_slot *memslot = s2fd->memslot;
+ 	unsigned long hva = s2fd->hva;
+ 	unsigned long esr = s2fd->esr;
++	struct kvm_s2_mmu *mmu = s2fd->mmu;
+ 	int ret = 0;
+ 	bool write_fault, writable, force_pte = false;
+ 	bool exec_fault, mte_allowed;
+@@ -1704,7 +1706,7 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ #endif
+ 
+ 	read_lock(&kvm->mmu_lock);
+-	pgt = vcpu->arch.hw_mmu->pgt;
++	pgt = mmu->pgt;
+ 	if (mmu_invalidate_retry(kvm, mmu_seq))
+ 		goto out_unlock;
+ 
+@@ -1825,6 +1827,7 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 	struct kvm_memory_slot *memslot;
+ 	unsigned long hva, iss2;
+ 	unsigned long esr = kvm_vcpu_get_esr(vcpu);
++	struct kvm_s2_mmu *mmu = vcpu->arch.hw_mmu;
+ 	bool is_iabt, write_fault, writable;
+ 	gfn_t gfn;
+ 	int ret, idx;
+@@ -1852,7 +1855,7 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 		}
+ 
+ 		/* Falls between the IPA range and the PARange? */
+-		if (fault_ipa >= BIT_ULL(vcpu->arch.hw_mmu->pgt->ia_bits)) {
++		if (fault_ipa >= BIT_ULL(mmu->pgt->ia_bits)) {
+ 			fault_ipa |= kvm_vcpu_get_hfar(vcpu) & GENMASK(11, 0);
+ 
+ 			if (is_iabt)
+@@ -1961,6 +1964,7 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 		.memslot	= memslot,
+ 		.hva		= hva,
+ 		.esr		= esr,
++		.mmu		= mmu,
+ 	};
+ 
+ 	ret = user_mem_abort(&s2fd, fault_status);

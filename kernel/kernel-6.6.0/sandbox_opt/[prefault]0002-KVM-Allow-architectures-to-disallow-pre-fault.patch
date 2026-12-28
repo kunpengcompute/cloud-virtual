@@ -1,0 +1,133 @@
+From ee5512d48420c1c97cf0c9478aa3d9699d2acd22 Mon Sep 17 00:00:00 2001
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Sat, 21 Nov 2026 10:55:30 +0800
+Subject: [PATCH 02/20] KVM: Allow architectures to disallow pre-fault
+
+mainline inclusion
+from mainline-v7.4-rc1
+commit caa63620f9e37a5eec4d0af13534ebd6c0d33f97
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10374
+CVE: NA
+
+Reference: https://github.com/torvalds/linux/commit/caa63620f9e37a5eec4d0af13534ebd6c0d33f97
+
+--------------------------------
+
+commit caa63620f9e37a5eec4d0af13534ebd6c0d33f97 upstream
+
+All existing architectures which implement KVM pre-fault (x86, s390) have
+mechanisms for disallowing pre-faulting.
+
+Currently these are open coded as part of kvm_arch_vcpu_pre_fault_memory().
+
+Formalise this by moving them into a new kvm_arch_pre_fault_allowed() hook,
+which every architecture selecting CONFIG_KVM_GENERIC_PRE_FAULT_MEMORY must
+implement, returning an error code if the operation is disallowed or 0
+otherwise.
+
+The hook is called early in the generic code, allowing architectures to
+disallow the operation prior to vCPU load.
+
+This is important, as kvm_vcpu_pre_fault_memory() is the only place where
+generic code can call vcpu_load() on a vCPU that has not yet been
+initialised.
+
+This lays the foundation for a future change which implements pre-faulting
+for arm64 which needs to disallow the mechanism for uninitialised vCPUs.
+
+[Backport note] Adapted for OLK-6.6:
+- Only x86 selects CONFIG_KVM_GENERIC_PRE_FAULT_MEMORY in this tree,
+  so the s390 and TDX hunks from the upstream patch are omitted.
+- OLK-6.6 stores pre_fault_allowed in struct kvm_arch_ext, so the x86
+  hook checks kvm->arch_ext.pre_fault_allowed instead of
+  kvm->arch.pre_fault_allowed.
+- The now-redundant check in kvm_arch_vcpu_pre_fault_memory() is
+  dropped, matching the upstream change.
+
+Additional backport notes (OLK-6.6 branch):
+- Applied on OLK-6.6; the x86 hook checks kvm->arch_ext.pre_fault_allowed.
+
+Suggested-by: Oliver Upton <oupton@kernel.org>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Acked-by: Sean Christopherson <seanjc@google.com>
+Reviewed-by: Fuad Tabba <fuad.tabba@linux.dev>
+Tested-by: Fuad Tabba <fuad.tabba@linux.dev>
+Link: https://patch.msgid.link/20260923-kvm-arm-prefault-v4-1-d4b0b4dfa8c3@kernel.org
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+Signed-off-by: Yanan Wang <wangyanan55@huawei.com>
+---
+ arch/x86/kvm/mmu/mmu.c   | 11 ++++++++---
+ include/linux/kvm_host.h |  1 +
+ virt/kvm/kvm_main.c      | 10 +++++++++-
+ 3 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
+index e5fab3b..5bc66fa 100644
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -4704,6 +4704,14 @@ static int kvm_tdp_map_page(struct kvm_vcpu *vcpu, gpa_t gpa, u64 error_code,
+ 	}
+ }
+ 
++int kvm_arch_pre_fault_allowed(struct kvm_vcpu *vcpu)
++{
++	if (!vcpu->kvm->arch_ext.pre_fault_allowed)
++		return -EOPNOTSUPP;
++
++	return 0;
++}
++
+ long kvm_arch_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+ 				    struct kvm_pre_fault_memory *range)
+ {
+@@ -4712,9 +4720,6 @@ long kvm_arch_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+ 	u64 end;
+ 	int r;
+ 
+-	if (!vcpu->kvm->arch_ext.pre_fault_allowed)
+-		return -EOPNOTSUPP;
+-
+ 	/*
+ 	 * reload is efficient when called repeatedly, so we can do it on
+ 	 * every iteration.
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index b9f3733..073a492 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -2675,6 +2675,7 @@ void kvm_arch_gmem_invalidate_range(struct kvm *kvm, struct kvm_gfn_range *range
+ #endif
+ 
+ #ifdef CONFIG_KVM_GENERIC_PRE_FAULT_MEMORY
++int kvm_arch_pre_fault_allowed(struct kvm_vcpu *vcpu);
+ long kvm_arch_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+ 				    struct kvm_pre_fault_memory *range);
+ #endif
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index 0c098e4..d972e3f 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -4605,7 +4605,7 @@ static int kvm_vcpu_ioctl_get_stats_fd(struct kvm_vcpu *vcpu)
+ static int kvm_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+ 				     struct kvm_pre_fault_memory *range)
+ {
+-	int idx;
++	int idx, err;
+ 	long r;
+ 	u64 full_size;
+ 
+@@ -4617,6 +4617,14 @@ static int kvm_vcpu_pre_fault_memory(struct kvm_vcpu *vcpu,
+ 	    range->gpa + range->size <= range->gpa)
+ 		return -EINVAL;
+ 
++	/*
++	 * Certain architectures (e.g. arm64) need to reject the ioctl 'early'
++	 * before vcpu_load().
++	 */
++	err = kvm_arch_pre_fault_allowed(vcpu);
++	if (err)
++		return err;
++
+ 	vcpu_load(vcpu);
+ 	idx = srcu_read_lock(&vcpu->kvm->srcu);
+ 
