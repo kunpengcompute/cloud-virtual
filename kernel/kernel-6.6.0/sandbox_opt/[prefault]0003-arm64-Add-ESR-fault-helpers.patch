@@ -1,0 +1,139 @@
+From f6729ae1082ba929ef775aad918d4e56d9c92af6 Mon Sep 17 00:00:00 2001
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Sat, 21 Nov 2026 10:55:31 +0800
+Subject: [PATCH 03/20] arm64: Add ESR fault helpers
+
+mainline inclusion
+from mainline-v7.4-rc1
+commit eb2eb48c8d72b19a7163cfc9e4b416e60f5b9e2d
+category: feature
+bugzilla: https://atomgit.com/openeuler/kernel/issues/10374
+CVE: NA
+
+Reference: https://github.com/torvalds/linux/commit/eb2eb48c8d72b19a7163cfc9e4b416e60f5b9e2d
+
+--------------------------------
+
+commit eb2eb48c8d72b19a7163cfc9e4b416e60f5b9e2d upstream
+
+Add helper functions which operate directly on an ESR value rather than
+trying to access the register itself.
+
+These mirror equivalent KVM vCPU wrappers in kvm_emulate.h and allow those
+wrappers and KVM's stage-2 fault handling to operate on a plain ESR value.
+
+This is needed to later generate a synthetic fault for the stage-2 page
+table pre-faulting mechanism.
+
+No functional change intended.
+
+[Backport note] Adapted for OLK-6.6:
+- The C helper block is guarded by __ASSEMBLY__ in this tree, so the
+  helpers were inserted there instead of after an __ASSEMBLER__ guard.
+- OLK-6.6 only defines ESR_ELx_FSC_SEA_TTW0..3 and
+  ESR_ELx_FSC_SECC_TTW0..3. The function-like ESR_ELx_FSC_SEA_TTW(n)
+  and ESR_ELx_FSC_SECC_TTW(n) macros used by esr_abt_is_sea() were
+  added so the upstream switch-range logic can be kept verbatim.
+- esr_abt_get_fault_level() is added as the ESR-based counterpart of
+  kvm_vcpu_trap_get_fault_level(), which now simply wraps it.
+
+Additional backport notes (OLK-6.6 branch):
+- Adapted for OLK-6.6: esr_abt_is_s1ptw() and esr_abt_is_exec_fault() did not
+  land from the original hunk and were added explicitly.
+
+Reviewed-by: Oliver Upton <oupton@kernel.org>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Reviewed-by: Fuad Tabba <fuad.tabba@linux.dev>
+Tested-by: Fuad Tabba <fuad.tabba@linux.dev>
+Link: https://patch.msgid.link/20260923-kvm-arm-prefault-v4-2-d4b0b4dfa8c3@kernel.org
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+Signed-off-by: Yanan Wang <wangyanan55@huawei.com>
+---
+ arch/arm64/include/asm/esr.h         | 36 ++++++++++++++++++++++++++++
+ arch/arm64/include/asm/kvm_emulate.h | 12 +++++++++-
+ 2 files changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/include/asm/esr.h b/arch/arm64/include/asm/esr.h
+index cf3cfc9..b2571c4 100644
+--- a/arch/arm64/include/asm/esr.h
++++ b/arch/arm64/include/asm/esr.h
+@@ -130,6 +130,8 @@
+ #define ESR_ELx_FSC_SECC_TTW1	(0x1d)
+ #define ESR_ELx_FSC_SECC_TTW2	(0x1e)
+ #define ESR_ELx_FSC_SECC_TTW3	(0x1f)
++#define ESR_ELx_FSC_SEA_TTW(n)	(0x14 + (n))
++#define ESR_ELx_FSC_SECC_TTW(n)	(0x1c + (n))
+ 
+ /* ISS field definitions for Data Aborts */
+ #define ESR_ELx_ISV_SHIFT	(24)
+@@ -393,6 +395,40 @@
+ #ifndef __ASSEMBLY__
+ #include <asm/types.h>
+ 
++static __always_inline bool esr_trap_is_iabt(unsigned long esr)
++{
++	return ESR_ELx_EC(esr) == ESR_ELx_EC_IABT_LOW;
++}
++
++static __always_inline u8 esr_abt_get_fault_level(unsigned long esr)
++{
++	return esr & ESR_ELx_FSC_LEVEL;
++}
++
++/* Always check for S1PTW *before* using this. */
++static __always_inline bool esr_dabt_is_write(unsigned long esr)
++{
++	return esr & ESR_ELx_WNR;
++}
++
++static __always_inline bool esr_dabt_is_cm(unsigned long esr)
++{
++	return esr & ESR_ELx_CM;
++}
++
++static __always_inline bool esr_abt_is_sea(unsigned long esr)
++{
++	switch (esr & ESR_ELx_FSC) {
++	case ESR_ELx_FSC_EXTABT:
++	case ESR_ELx_FSC_SEA_TTW(-1) ... ESR_ELx_FSC_SEA_TTW(3):
++	case ESR_ELx_FSC_SECC:
++	case ESR_ELx_FSC_SECC_TTW(-1) ... ESR_ELx_FSC_SECC_TTW(3):
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static inline bool esr_is_data_abort(unsigned long esr)
+ {
+ 	const unsigned long ec = ESR_ELx_EC(esr);
+diff --git a/arch/arm64/include/asm/kvm_emulate.h b/arch/arm64/include/asm/kvm_emulate.h
+index 60ed794..f2ca178 100644
+--- a/arch/arm64/include/asm/kvm_emulate.h
++++ b/arch/arm64/include/asm/kvm_emulate.h
+@@ -326,6 +326,16 @@ static __always_inline u64 kvm_vcpu_get_esr(const struct kvm_vcpu *vcpu)
+ 	return vcpu->arch.fault.esr_el2;
+ }
+ 
++static __always_inline bool esr_abt_is_s1ptw(unsigned long esr)
++{
++	return esr & ESR_ELx_S1PTW;
++}
++
++static __always_inline bool esr_abt_is_exec_fault(unsigned long esr)
++{
++	return esr_trap_is_iabt(esr) && !esr_abt_is_s1ptw(esr);
++}
++
+ static __always_inline int kvm_vcpu_get_condition(const struct kvm_vcpu *vcpu)
+ {
+ 	u64 esr = kvm_vcpu_get_esr(vcpu);
+@@ -435,7 +445,7 @@ static __always_inline u8 kvm_vcpu_trap_get_fault_type(const struct kvm_vcpu *vc
+ 
+ static __always_inline u8 kvm_vcpu_trap_get_fault_level(const struct kvm_vcpu *vcpu)
+ {
+-	return kvm_vcpu_get_esr(vcpu) & ESR_ELx_FSC_LEVEL;
++	return esr_abt_get_fault_level(kvm_vcpu_get_esr(vcpu));
+ }
+ 
+ static __always_inline bool kvm_vcpu_abt_issea(const struct kvm_vcpu *vcpu)

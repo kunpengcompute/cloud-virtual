@@ -1,0 +1,35 @@
+From ecea8e0511ef513494d6983a07b075c0d8c121d2 Mon Sep 17 00:00:00 2001
+From: Mauro Carvalho Chehab <mchehab+huawei@kernel.org>
+Date: Tue, 23 Sep 2025 09:04:08 +0200
+Subject: [PATCH 28/41] acpi/generic_event_device.c: enable use_hest_addr for
+ QEMU 10.x
+
+Now that we have everything in place, enable using HEST GPA
+instead of etc/hardware_errors GPA.
+
+Signed-off-by: Mauro Carvalho Chehab <mchehab+huawei@kernel.org>
+Reviewed-by: Jonathan Cameron <Jonathan.Cameron@huawei.com>
+Reviewed-by: Igor Mammedov <imammedo@redhat.com>
+Reviewed-by: Michael S. Tsirkin <mst@redhat.com>
+Message-ID: <ad77b64aa1f09141efe942539445908631423975.1758610789.git.mchehab+huawei@kernel.org>
+Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+---
+ hw/acpi/generic_event_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hw/acpi/generic_event_device.c b/hw/acpi/generic_event_device.c
+index a9aaa757e65..d744c0921a5 100644
+--- a/hw/acpi/generic_event_device.c
++++ b/hw/acpi/generic_event_device.c
+@@ -334,7 +334,7 @@ static void acpi_ged_send_event(AcpiDeviceIf *adev, AcpiEventStatusBits ev)
+ static Property acpi_ged_properties[] = {
+     DEFINE_PROP_UINT32("ged-event", AcpiGedState, ged_event_bitmap, 0),
+     DEFINE_PROP_BOOL("x-has-hest-addr", AcpiGedState,
+-                     ghes_state.use_hest_addr, false),
++                     ghes_state.use_hest_addr, true),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+-- 
+2.50.1 (Apple Git-155)
+

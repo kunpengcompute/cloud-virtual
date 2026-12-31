@@ -1,0 +1,37 @@
+From 4e3e55fd7658596f0ace04af88e036ed19bc6bc1 Mon Sep 17 00:00:00 2001
+From: wangyize <wangyize7@huawei.com>
+Date: Mon, 30 Nov 2026 15:51:23 +0800
+Subject: [PATCH 7/7] accel/kvm/kvm-all: add switch to reduce the invoking path
+
+Add a switch to kvm_cpu_synchronize_state. If all vcpus are
+in the stop state, directly invoke do_kvm_cpu_synchronize_state.
+
+This invocation eliminates unnecessary thread switchover and
+context switching overhead.
+
+Signed-off-by: Chuan Zheng <zhengchuan@huawei.com>
+Signed-off-by: Yize Wang <wangyize7@huawei.com>
+---
+ accel/kvm/kvm-all.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+index 834997cb47..19b9ab9c5a 100644
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -2982,7 +2982,11 @@ static void do_kvm_cpu_synchronize_state(CPUState *cpu, run_on_cpu_data arg)
+ void kvm_cpu_synchronize_state(CPUState *cpu)
+ {
+     if (!cpu->vcpu_dirty && !kvm_state->guest_state_protected) {
+-        run_on_cpu(cpu, do_kvm_cpu_synchronize_state, RUN_ON_CPU_NULL);
++        if (runstate_check(RUN_STATE_FINISH_MIGRATE)) {
++            do_kvm_cpu_synchronize_state(cpu, RUN_ON_CPU_NULL);
++        } else {
++            run_on_cpu(cpu, do_kvm_cpu_synchronize_state, RUN_ON_CPU_NULL);
++        }
+     }
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

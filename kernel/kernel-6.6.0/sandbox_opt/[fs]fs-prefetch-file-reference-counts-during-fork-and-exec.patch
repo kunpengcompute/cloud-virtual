@@ -1,0 +1,76 @@
+From d84a2e437bdd1db9144a38b2ca4903dc1a9663fa Mon Sep 17 00:00:00 2001
+From: wangyouhang <youhangwang@foxmail.com>
+Date: Wed, 4 Nov 2026 12:01:48 +0800
+Subject: [PATCH] fs: prefetch file reference counts during fork and exec
+
+The descriptor walks in dup_fd() and do_close_on_exec() access file
+objects that may be scattered in memory. Fetching their cache lines
+can add latency while processing large descriptor tables.
+
+Prefetch the file reference count four descriptors ahead of the current
+entry so that the memory access can overlap with ongoing work. Skip
+NULL entries and bound each lookahead by the remaining descriptor
+range. Use rcu_dereference_raw() for the added pointer loads, matching
+the existing descriptor access in dup_fd().
+
+The fork path continues to acquire references with get_file(), and the
+exec path continues to close files with filp_close().
+
+Signed-off-by: wangyouhang <youhangwang@foxmail.com>
+---
+ fs/file.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/fs/file.c b/fs/file.c
+index 9d763a7..3a37cfb 100644
+--- a/fs/file.c
++++ b/fs/file.c
+@@ -21,6 +21,7 @@
+ #include <linux/rcupdate.h>
+ #include <linux/filescontrol.h>
+ #include <linux/close_range.h>
++#include <linux/prefetch.h>
+ #include <net/sock.h>
+ 
+ #include "internal.h"
+@@ -384,6 +385,19 @@ struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_ho
+ 	 */
+ 	for (i = open_files; i != 0; i--) {
+ 		struct file *f = rcu_dereference_raw(*old_fds++);
++		/*
++		 * The fd array is walked sequentially but the struct files
++		 * it points at can be scattered across the machine; prefetch
++		 * the refcount a few entries ahead so the cacheline fill
++		 * overlaps with the current atomic refcount.  This loop runs
++		 * under ->file_lock, so on large fd tables every cycle here
++		 * serializes against every other fork of this process.
++		 */
++		if (i > 4) {
++			struct file *pf = rcu_dereference_raw(old_fds[3]);
++			if (pf)
++				prefetchw(&pf->f_count);
++		}
+ 		if (f) {
+ 			get_file(f);
+ 		} else {
+@@ -845,6 +859,17 @@ void do_close_on_exec(struct files_struct *files)
+ 			struct file *file;
+ 			if (!(set & 1))
+ 				continue;
++			/*
++			 * Same as dup_fd(): the close-on-exec walk over a
++			 * large fd table is latency bound on the struct
++			 * files it touches; prefetch a few fds ahead so the
++			 * cacheline fill overlaps with filp_close().
++			 */
++			if (fd + 4 < fdt->max_fds) {
++				struct file *pf = rcu_dereference_raw(fdt->fd[fd + 4]);
++				if (pf)
++					prefetchw(&pf->f_count);
++			}
+ 			file = fdt->fd[fd];
+ 			if (!file)
+ 				continue;
+-- 
+2.50.1 (Apple Git-155)
+

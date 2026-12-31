@@ -1,0 +1,139 @@
+From 92ba781e716a434d8bad71d9f70cac35eb0bb078 Mon Sep 17 00:00:00 2001
+From: youhwsh <youhangwang@foxmail.com>
+Date: Mon, 19 Oct 2026 14:20:09 +0800
+Subject: [PATCH] perf(vsock): add epoll timeout for suppressed-kick recovery
+
+Under concurrent sandbox boot storms, a virtio-vsock guest driver may
+legally suppress its queue kick when notification suppression
+(used_event) indicates a kick is unnecessary. If the host vsock device
+already finished draining the queue right before the new descriptor
+became visible, no eventfd fires and the pending TX/RX descriptor can
+stall indefinitely (observed ~737ms stalls on initial vsock connection
+and guest RPCs during sandbox creation).
+
+Switch the vsock epoll loop from blocking indefinitely in helper.run()
+to helper.run_with_timeout() with a 20ms timeout
+(VSOCK_EPOLL_DRAIN_TIMEOUT_MS), and implement handle_timeout() to
+re-drain the TX queue and any pending RX work. Also add a unit test
+verifying queue draining on timeout without an eventfd kick.
+
+Backported onto CubeSandbox v0.5.1 (a164417f497234a0d787cb328b0ae96480b1569b).
+
+BoostKit-PR: boostkit/CubeSandbox!14
+BoostKit-commit: 6db893026eae04b2117460308d31f3dd28330f32
+Signed-off-by: North-C <liuyuqingxd@foxmail.com>
+---
+ hypervisor/virtio-devices/src/vsock/device.rs | 76 ++++++++++++++++++-
+ 1 file changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/hypervisor/virtio-devices/src/vsock/device.rs b/hypervisor/virtio-devices/src/vsock/device.rs
+index 27fde63a..b9538555 100644
+--- a/hypervisor/virtio-devices/src/vsock/device.rs
++++ b/hypervisor/virtio-devices/src/vsock/device.rs
+@@ -60,6 +60,17 @@ const QUEUE_SIZE: u16 = 256;
+ const NUM_QUEUES: usize = 3;
+ const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE; NUM_QUEUES];
+ 
++// Maximum period (ms) the vsock epoll loop may sleep without draining the
++// virtio queues. A driver may legally suppress its queue kick when the
++// device's notification-suppression (used_event) says it is not needed;
++// if the device already drained the queue before the new descriptor became
++// visible, no eventfd ever fires and the response can be stranded for a
++// long time (observed ~737ms stalls under concurrent boot storms). Bounding
++// the epoll wait with this timeout and re-walking the queues in
++// handle_timeout() guarantees a suppressed kick is recovered within this
++// period instead of waiting indefinitely for a wakeup that never comes.
++const VSOCK_EPOLL_DRAIN_TIMEOUT_MS: i32 = 20;
++
+ // New descriptors are pending on the rx queue.
+ pub const RX_QUEUE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
+ // New descriptors are pending on the tx queue.
+@@ -227,7 +238,19 @@ where
+             self.backend.write().unwrap().add_host_sock();
+         }
+ 
+-        helper.run(paused, paused_sync, self)?;
++        // Use a bounded epoll timeout instead of blocking forever, so a
++        // suppressed queue kick (see VSOCK_EPOLL_DRAIN_TIMEOUT_MS) is
++        // recovered by handle_timeout() re-draining the queues. Without
++        // this, a response stranded in the TX queue could wait indefinitely
++        // for a wakeup that never arrives, stalling guest RPCs by ~700ms
++        // under concurrent boot storms.
++        helper.run_with_timeout(
++            paused,
++            paused_sync,
++            self,
++            VSOCK_EPOLL_DRAIN_TIMEOUT_MS,
++            false,
++        )?;
+ 
+         Ok(())
+     }
+@@ -345,6 +368,35 @@ where
+ 
+         Ok(())
+     }
++
++    /// Periodically re-drain the virtio queues when the epoll wait times out.
++    ///
++    /// This is the recovery path for a suppressed queue kick: a driver may
++    /// omit the kick (notification suppression) because it believes the
++    /// device is already aware of pending work, but the device may have
++    /// drained the queue just before the new descriptor became visible. In
++    /// that window no eventfd fires, and without this re-drain the response
++    /// can remain stranded indefinitely while the guest waits (observed
++    /// ~737ms stalls under concurrent boot storms). Walking the TX queue
++    /// here delivers the pending packet to the backend and triggers
++    /// signal_used_queue -> irqfd, waking the guest.
++    fn handle_timeout(
++        &mut self,
++        _helper: &mut EpollHelper,
++    ) -> result::Result<(), EpollHelperError> {
++        self.process_tx().map_err(|e| {
++            EpollHelperError::HandleEvent(anyhow!("Failed to process TX queue on timeout: {:?}", e))
++        })?;
++        if self.backend.read().unwrap().has_pending_rx() {
++            self.process_rx().map_err(|e| {
++                EpollHelperError::HandleEvent(anyhow!(
++                    "Failed to process RX queue on timeout: {:?}",
++                    e
++                ))
++            })?;
++        }
++        Ok(())
++    }
+ }
+ 
+ /// Virtio device exposing virtual socket to the guest.
+@@ -909,6 +961,28 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn test_timeout_drains_queues_without_a_kick() {
++        for pending_rx in [false, true] {
++            let test_ctx = TestContext::new();
++            let mut ctx = test_ctx.create_epoll_handler_context();
++            ctx.handler
++                .backend
++                .write()
++                .unwrap()
++                .set_pending_rx(pending_rx);
++            let mut epoll_helper =
++                EpollHelper::new(&ctx.handler.kill_evt, &ctx.handler.pause_evt).unwrap();
++
++            // No queue eventfd is signalled: the timeout must recover a
++            // descriptor stranded by notification suppression.
++            ctx.handler.handle_timeout(&mut epoll_helper).unwrap();
++            assert_eq!(ctx.guest_txvq.used.idx.get(), 1);
++            assert_eq!(ctx.guest_rxvq.used.idx.get(), u16::from(pending_rx));
++            assert_eq!(ctx.handler.backend.read().unwrap().evset, None);
++        }
++    }
++
+     #[test]
+     fn test_unknown_event() {
+         let test_ctx = TestContext::new();
+-- 
+2.50.1 (Apple Git-155)
+

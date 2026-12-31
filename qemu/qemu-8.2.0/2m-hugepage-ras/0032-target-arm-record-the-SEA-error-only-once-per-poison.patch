@@ -1,0 +1,333 @@
+From dba586ce7f5bfcf889b36d32cbde26851ffdeacc Mon Sep 17 00:00:00 2001
+From: renyanyi <renyanyi@huawei.com>
+Date: Thu, 5 Nov 2026 19:56:21 +0800
+Subject: [PATCH 32/41] target/arm: record the SEA error only once per poisoned
+ page
+
+The synchronous (SEA notified) HEST error source has a single-slot
+Error Status Block which the guest reads on every SEA. Re-recording a
+CPER for a page whose error is already recorded there would just
+contend with itself for the read-ack handshake, and the guest treats
+repeated memory_failure() of the same page as idempotent, so record
+the error only for the first fault on the page. Claim and release the
+record with the new kvm_hwpoison_page_notify() and
+kvm_hwpoison_page_unnotify(), which keep the per-channel notification
+state (synchronous/async) of every page in the hwpoison list.
+
+On a record failure, e.g. when the guest did not acknowledge the
+previous error, release the record so that a later fault on the same
+page retries it, and report the failure at most once per second instead
+of aborting QEMU: the page stays isolated by the host kernel, so a
+guest which never acknowledges its errors (no APEI support, or wedged)
+must not take the whole VM down or flood the log. Generalize
+kvm_arm_ao_notify_failed() into kvm_arm_record_error_failed() which
+takes the channel name.
+
+Inject the SEA regardless of the record outcome: the vCPU can only get
+past the faulting instruction across the exception boundary, a silent
+return would leave it re-faulting on the same instruction forever.
+
+The asynchronous (GPIO notified) path now also skips pages which were
+already notified on the synchronous channel, as the error is already
+reported to the guest.
+
+Signed-off-by: Ren Yanyi <renyanyi@huawei.com>
+
+Co-Authored-By: GLM-5.3 Flash
+---
+ accel/kvm/kvm-all.c      | 66 ++++++++++++++++++++++++++++++++++------
+ hw/arm/virt.c            |  7 +----
+ include/hw/acpi/ghes.h   | 10 +-----
+ include/sysemu/kvm_int.h | 42 +++++++++++++++++++++++--
+ target/arm/kvm64.c       | 48 ++++++++++-------------------
+ 5 files changed, 115 insertions(+), 58 deletions(-)
+
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+index 7db60f5024c..f22e8b2d06a 100644
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -1222,17 +1222,12 @@ int kvm_vm_check_extension(KVMState *s, unsigned int extension)
+  * We track the poisoned pages to be able to:
+  * - replace them on VM reset
+  * - block a migration for a VM with a poisoned page
+- * - deduplicate the asynchronous error notifications sent to the guest
++ * - deduplicate the error notifications sent to the guest
+  */
+ typedef struct HWPoisonPage {
+     ram_addr_t ram_addr;
+     QLIST_ENTRY(HWPoisonPage) list;
+-    /*
+-     * True while an asynchronous (GPIO notified, ACPI_HEST_SRC_ID_GPIO)
+-     * error notification for this page is in flight. Guarded by the BQL:
+-     * both SIGBUS delivery paths (the vCPU thread after KVM_RUN, and the
+-     * main thread via signalfd) run with the BQL held.
+-     */
++    bool sea_notified;
+     bool ao_notified;
+ } HWPoisonPage;
+ 
+@@ -1261,18 +1256,70 @@ void kvm_hwpoison_page_add(ram_addr_t ram_addr)
+     }
+     page = g_new(HWPoisonPage, 1);
+     page->ram_addr = ram_addr;
++    page->sea_notified = false;
+     page->ao_notified = false;
+     QLIST_INSERT_HEAD(&hwpoison_page_list, page, list);
+ }
+ 
++/*
++ * Claim the record of a poisoned page in the synchronous (SEA) error
++ * source, adding the page to the hwpoison list if it is not tracked yet.
++ *
++ * The caller owns the record only if true is returned: it must then record
++ * the CPER in the synchronous error source. If false is returned the error
++ * of this page was already recorded there and the caller must only inject
++ * the SEA: the guest reads the single-slot Error Status Block of the source
++ * on every SEA and finds the record of this same page in it.
++ */
++bool kvm_hwpoison_page_notify(ram_addr_t ram_addr)
++{
++    HWPoisonPage *page;
++
++    QLIST_FOREACH(page, &hwpoison_page_list, list) {
++        if (page->ram_addr == ram_addr) {
++            if (page->sea_notified) {
++                /* the error of this page was already recorded */
++                return false;
++            }
++            page->sea_notified = true;
++            return true;
++        }
++    }
++
++    /* the page is not tracked yet: add it and claim the record */
++    page = g_new(HWPoisonPage, 1);
++    page->ram_addr = ram_addr;
++    page->sea_notified = true;
++    page->ao_notified = false;
++    QLIST_INSERT_HEAD(&hwpoison_page_list, page, list);
++    return true;
++}
++
++/*
++ * Release the record of a poisoned page in the synchronous (SEA) error
++ * source after the CPER record failed, so that a subsequent fault on the
++ * same page can retry it.
++ */
++void kvm_hwpoison_page_unnotify(ram_addr_t ram_addr)
++{
++    HWPoisonPage *page;
++
++    QLIST_FOREACH(page, &hwpoison_page_list, list) {
++        if (page->ram_addr == ram_addr) {
++            page->sea_notified = false;
++            return;
++        }
++    }
++}
++
+ bool kvm_hwpoison_page_notify_ao(ram_addr_t ram_addr)
+ {
+     HWPoisonPage *page;
+ 
+     QLIST_FOREACH(page, &hwpoison_page_list, list) {
+         if (page->ram_addr == ram_addr) {
+-            if (page->ao_notified) {
+-                /* an asynchronous notification is already in flight */
++            if (page->ao_notified || page->sea_notified) {
++                /* the page already has an error notification in flight */
+                 return false;
+             }
+             page->ao_notified = true;
+@@ -1283,6 +1330,7 @@ bool kvm_hwpoison_page_notify_ao(ram_addr_t ram_addr)
+     /* the page is not tracked yet: add it and claim the notification */
+     page = g_new(HWPoisonPage, 1);
+     page->ram_addr = ram_addr;
++    page->sea_notified = false;
+     page->ao_notified = true;
+     QLIST_INSERT_HEAD(&hwpoison_page_list, page, list);
+     return true;
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 4e54bfbb9cb..a19de29b264 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1288,12 +1288,7 @@ static void virt_generic_error_req(Notifier *n, void *opaque)
+ {
+     uint16_t *source_id = opaque;
+ 
+-    /*
+-     * The asynchronous GPIO notified sources: QMP injected errors and
+-     * asynchronous (action optional) hardware errors. The synchronous
+-     * source (ACPI_HEST_SRC_ID_SYNC) is not notified here: its errors
+-     * are reported to the guest via a synchronous external abort.
+-     */
++    /* source ACPI_HEST_SRC_ID_SYNC is not notified here */
+     if (*source_id != ACPI_HEST_SRC_ID_QMP &&
+         *source_id != ACPI_HEST_SRC_ID_GPIO) {
+         return;
+diff --git a/include/hw/acpi/ghes.h b/include/hw/acpi/ghes.h
+index 5776e3cc074..975c39c0795 100644
+--- a/include/hw/acpi/ghes.h
++++ b/include/hw/acpi/ghes.h
+@@ -66,15 +66,7 @@ enum AcpiGhesNotifyType {
+ enum AcpiGhesSourceID {
+     ACPI_HEST_SRC_ID_SYNC,
+     ACPI_HEST_SRC_ID_QMP,       /* Use it only for QMP injected errors */
+-    /*
+-     * Asynchronous (action optional) hardware errors, e.g. SIGBUS/
+-     * BUS_MCEERR_AO errors discovered by the host kernel while no vCPU
+-     * consumes the page. Like ACPI_HEST_SRC_ID_QMP it is notified via
+-     * GPIO signalling + the GED error event, but it has its own Error
+-     * Status Block and Read Ack register so that asynchronous hardware
+-     * errors never contend with QMP injected errors.
+-     */
+-    ACPI_HEST_SRC_ID_GPIO,
++    ACPI_HEST_SRC_ID_GPIO,      /* Asynchronous (action optional) hardware errors */
+ };
+ 
+ typedef struct AcpiNotificationSourceId {
+diff --git a/include/sysemu/kvm_int.h b/include/sysemu/kvm_int.h
+index 10963efaaf9..eff36689450 100644
+--- a/include/sysemu/kvm_int.h
++++ b/include/sysemu/kvm_int.h
+@@ -144,6 +144,43 @@ void kvm_set_max_memslot_size(hwaddr max_slot_size);
+  */
+ void kvm_hwpoison_page_add(ram_addr_t ram_addr);
+ 
++/**
++ * kvm_hwpoison_page_notify:
++ *
++ * Parameters:
++ *  @ram_addr: the address in the RAM for the poisoned page
++ *
++ * Claim the record of a poisoned page in the synchronous (SEA notified)
++ * error source, adding the page to the hwpoison list if it is not tracked
++ * yet.
++ *
++ * The caller owns the record only if true is returned: it must then record
++ * the CPER in the synchronous error source. If false is returned the error
++ * of this page was already recorded there and the caller must only inject
++ * the SEA.
++ *
++ * Requires the BQL, like both SIGBUS delivery paths.
++ *
++ * Return: true if the caller owns the record, false otherwise.
++ */
++bool kvm_hwpoison_page_notify(ram_addr_t ram_addr);
++
++/**
++ * kvm_hwpoison_page_unnotify:
++ *
++ * Parameters:
++ *  @ram_addr: the address in the RAM for the poisoned page
++ *
++ * Release the record of a poisoned page in the synchronous (SEA notified)
++ * error source, e.g. after the CPER record failed, so that a subsequent
++ * fault on the same page can retry it.
++ *
++ * Requires the BQL, like both SIGBUS delivery paths.
++ *
++ * Return: None.
++ */
++void kvm_hwpoison_page_unnotify(ram_addr_t ram_addr);
++
+ /**
+  * kvm_hwpoison_page_notify_ao:
+  *
+@@ -155,8 +192,9 @@ void kvm_hwpoison_page_add(ram_addr_t ram_addr);
+  *
+  * The caller owns the notification only if true is returned: it must then
+  * record the CPER in the asynchronous error source and raise the guest
+- * error event. If false is returned an asynchronous notification was
+- * already sent for this page and the caller must not notify again.
++ * error event. If false is returned the page was already notified on the
++ * synchronous or the asynchronous channel and the caller must not notify
++ * again.
+  *
+  * Requires the BQL, like both SIGBUS delivery paths.
+  *
+diff --git a/target/arm/kvm64.c b/target/arm/kvm64.c
+index 9f6e5374eda..fb98e446067 100644
+--- a/target/arm/kvm64.c
++++ b/target/arm/kvm64.c
+@@ -1623,24 +1623,17 @@ int kvm_arch_get_registers(CPUState *cs, Error **errp)
+     return ret;
+ }
+ 
+-/*
+- * Report a failed asynchronous error notification at most once per second:
+- * the page stays isolated by the host kernel and a later fault on the same
+- * page retries the notification, so a guest which never consumes the error
+- * (missing CONFIG_ACPI_HED, or wedged) must not flood the log.
+- */
+-static void kvm_arm_ao_notify_failed(void)
++static void kvm_arm_record_error_failed(const char *channel)
+ {
+     static int64_t last_report_ns;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+ 
+-    if (!last_report_ns ||
+-        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - last_report_ns >
+-        NANOSECONDS_PER_SECOND) {
+-        error_report("failed to notify the guest about an asynchronous "
+-                     "memory error: the page stays isolated on the host "
+-                     "and the error will be re-reported when the guest "
+-                     "accesses it");
+-        last_report_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    if (!last_report_ns || now - last_report_ns > NANOSECONDS_PER_SECOND) {
++        error_report("failed to record the %s memory error for the guest: "
++                     "the page stays isolated on the host and the record "
++                     "will be retried when the guest faults on it again",
++                     channel);
++        last_report_ns = now;
+     }
+ }
+ 
+@@ -1664,14 +1657,14 @@ void kvm_arch_on_sigbus_vcpu(CPUState *c, int code, void *addr)
+              * synchronize the state and inject an error.
+              */
+             if (code == BUS_MCEERR_AR) {
+-                kvm_cpu_synchronize_state(c);
+-                if (!acpi_ghes_memory_errors(ags, ACPI_HEST_SRC_ID_SYNC,
+-                                             paddr)) {
+-                    kvm_inject_arm_sea(c);
+-                } else {
+-                    error_report("failed to record the error");
+-                    abort();
++                if (kvm_hwpoison_page_notify(ram_addr) &&
++                    acpi_ghes_memory_errors(ags, ACPI_HEST_SRC_ID_SYNC,
++                                            paddr)) {
++                    kvm_hwpoison_page_unnotify(ram_addr);
++                    kvm_arm_record_error_failed("synchronous (SEA)");
+                 }
++                kvm_cpu_synchronize_state(c);
++                kvm_inject_arm_sea(c);
+             }
+             /*
+              * For a BUS_MCEERR_AO the signal may have been delivered to
+@@ -1684,21 +1677,12 @@ void kvm_arch_on_sigbus_vcpu(CPUState *c, int code, void *addr)
+              * notified error source: recording it rings the GED error
+              * event, which makes the guest APEI machinery parse the CPER
+              * and offline the poisoned page without any vCPU context.
+-             *
+-             * Only the multi-source HEST layout (use_hest_addr) has such
+-             * an error source; on the legacy single source layout keep
+-             * the old silent behavior. Skip pages which were already
+-             * asynchronously notified. If the record fails because the
+-             * guest did not acknowledge the previous error, release the
+-             * notification and warn: the page stays isolated by the host
+-             * kernel, so a later guest access to it raises a synchronous
+-             * BUS_MCEERR_AR which is handled by the path above.
+              */
+             if (code == BUS_MCEERR_AO && ags->use_hest_addr &&
+                 kvm_hwpoison_page_notify_ao(ram_addr) &&
+                 acpi_ghes_memory_errors(ags, ACPI_HEST_SRC_ID_GPIO, paddr)) {
+                 kvm_hwpoison_page_unnotify_ao(ram_addr);
+-                kvm_arm_ao_notify_failed();
++                kvm_arm_record_error_failed("asynchronous (GPIO)");
+             }
+             return;
+         }
+-- 
+2.50.1 (Apple Git-155)
+

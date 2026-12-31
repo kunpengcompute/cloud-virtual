@@ -1,0 +1,172 @@
+From c8321ef20c48c3c3f084eadfcf3fd202f1b01ea9 Mon Sep 17 00:00:00 2001
+From: Yanan Wang <wangyanan55@huawei.com>
+Date: Thu, 26 Nov 2026 10:03:09 +0800
+Subject: [PATCH 20/20] Documentation: KVM: describe ARM64 access profile
+ replay
+
+Document the access, recording and batch ioctls, validation limits and
+partial-replay reporting.
+
+Describe kernel selftests and product-level off/on validation without
+treating demand-paging fallback as successful replay.
+
+Cloud Virtual adaptation of 59f8422edd612e3d260c4d289db24cabdf767086:
+Align the range API description with the ARM64 flags and document
+host granularity, recorder lifetime, partial results and boundary tests.
+
+Autonomously-by: Codex:GPT-6
+---
+ Documentation/virt/kvm/api.rst                | 16 ++--
+ Documentation/virt/kvm/arm/index.rst          |  1 +
+ .../virt/kvm/arm/prefault-profile.rst         | 85 +++++++++++++++++++
+ 3 files changed, 96 insertions(+), 6 deletions(-)
+ create mode 100644 Documentation/virt/kvm/arm/prefault-profile.rst
+
+diff --git a/Documentation/virt/kvm/api.rst b/Documentation/virt/kvm/api.rst
+index f4c76eb..8dba23b 100644
+--- a/Documentation/virt/kvm/api.rst
++++ b/Documentation/virt/kvm/api.rst
+@@ -6402,8 +6402,8 @@ Errors:
+   };
+ 
+ KVM_PRE_FAULT_MEMORY populates KVM's stage-2 page tables used to map memory
+-for the current vCPU state.  KVM maps memory as if the vCPU generated a
+-stage-2 read page fault, e.g. faults in memory as needed, but doesn't break
++for the current vCPU state.  With zero flags, KVM maps memory as if the vCPU
++generated a stage-2 read page fault, faulting in memory without breaking
+ CoW.  On arm64, KVM marks newly created stage-2 PTEs as Accessed, as it
+ does for any stage-2 fault, but leaves the Accessed state of existing PTEs
+ unchanged.  On x86, KVM does not mark any newly created stage-2 PTE as
+@@ -6413,8 +6413,8 @@ On arm64, a GPA is interpreted as an IPA, and never interpreted as the IPA
+ of a nested guest. Pre-faulting only populates canonical stage-2 page
+ tables.
+ 
+-The feature is not supported on arm64 if the protected KVM (pKVM) feature
+-is enabled.
++The feature is not supported on arm64 if protected KVM (pKVM) is enabled or
++the VM is a CCA or virtCCA realm.
+ 
+ In the case of confidential VM types where there is an initial set up of
+ private guest memory before the guest is 'finalized'/measured, this ioctl
+@@ -6427,7 +6427,7 @@ case, the ioctl can be called in parallel.
+ 
+ When the ioctl returns, the input values are updated to point to the
+ remaining range.  If `size` > 0 on return, the caller can just issue
+-the ioctl again with the same `struct kvm_map_memory` argument.
++the ioctl again with the same `struct kvm_pre_fault_memory` argument.
+ 
+ On x86, shadow page tables cannot support this ioctl because they
+ are indexed by virtual address or nested guest physical address.
+@@ -6436,7 +6436,11 @@ example because it is running a nested guest with nested page tables)
+ will fail with `EOPNOTSUPP` even if `KVM_CHECK_EXTENSION` reports
+ the capability to be present.
+ 
+-`flags` must currently be zero.
++On arm64, `flags` may also request explicit access using a combination
++of KVM_ARM_PRE_FAULT_READ, KVM_ARM_PRE_FAULT_WRITE and KVM_ARM_PRE_FAULT_EXEC.
++The padding must be zero and the entire range must fit in the VM IPA space.
++See :doc:`arm/prefault-profile` for details. Other architectures require
++zero flags.
+ 
+ 4.145 KVM_ARM_GET_VDOMAIN_NUM
+ ------------------------------
+diff --git a/Documentation/virt/kvm/arm/index.rst b/Documentation/virt/kvm/arm/index.rst
+index 7f231c7..16404fa 100644
+--- a/Documentation/virt/kvm/arm/index.rst
++++ b/Documentation/virt/kvm/arm/index.rst
+@@ -12,3 +12,4 @@ ARM
+    pvtime
+    ptp_kvm
+    vcpu-features
++   prefault-profile
+diff --git a/Documentation/virt/kvm/arm/prefault-profile.rst b/Documentation/virt/kvm/arm/prefault-profile.rst
+new file mode 100644
+index 0000000..4791439
+--- /dev/null
++++ b/Documentation/virt/kvm/arm/prefault-profile.rst
+@@ -0,0 +1,85 @@
++.. SPDX-License-Identifier: GPL-2.0
++
++ARM64 template access profiles and batch pre-fault
++==================================================
++
++These interfaces extend KVM_PRE_FAULT_MEMORY with explicit read, write and
++execute permissions, VM-wide access capture and a single-vCPU batch request.
++They are intended for recording a representative restore while building an
++immutable template and replaying its accesses before later vCPUs resume.
++
++Access semantics
++----------------
++
++KVM_ARM_PRE_FAULT_READ is 4, WRITE is 1 and EXEC is 2. Nonzero access masks
++request explicit permissions. Zero retains the legacy range ioctl behavior.
++Explicit write access resolves a writable host PFN and performs host CoW when
++needed. Read-only replay must not request a writable PFN. Explicit mappings
++use base pages and do not gain execute permission merely from ARM64 DIC.
++An existing mapping that lacks requested permissions is invalidated before
++rebuilding, including permission upgrades that require host CoW.
++
++VM profile ioctl
++----------------
++
++KVM_ARM_VM_PREFAULT_PROFILE takes struct kvm_arm_prefault_profile. START
++requires data to be zero and allocates a zeroed array covering base_gpa
++and pages. Each successful RAM fault adds the observed R/W/X permissions
++to the page entry atomically, including permission upgrades.
++STOP detaches the recorder, waits for in-flight SRCU readers, copies the array
++to the supplied userspace address and releases it. A nonzero byte encodes
++(log2(mapping size) << 3) | access. Zero means no access was observed.
++
++The array is limited to 2^21 base pages. Reserved fields must be zero. START
++returns EBUSY if a capture is active. STOP requires the same address window.
++Protected KVM, CCA and virtCCA realms are unsupported. Allocation and copy
++errors are returned to the caller. A failed copy on STOP still ends capture.
++Template builders must discard partial profiles.
++
++vCPU batch ioctl
++----------------
++
++KVM_ARM_VCPU_PREFAULT_BATCH takes struct kvm_arm_prefault_batch and an array
++of struct kvm_arm_prefault_run. Runs must be ordered, nonoverlapping,
++base-page aligned, within the IPA limit and use the host PAGE_SHIFT. Access
++must be a nonzero subset of R/W/X. At most 2^16 runs and 2^21 pages are allowed.
++The flags field is reserved and must be zero. There is no empty-page-table
++shortcut or special first-replay flag. The profile and batch interfaces
++use the host base page size. CubeSandbox templates require a 4 KiB host.
++
++Validation precedes mapping. The operation holds one vCPU/SRCU context and
++uses the normal stage-2 lookup and fault path for every run. Per-page failures
++increment skipped and set first_error without dropping later runs. A successful
++ioctl may report partial replay. Check applied, skipped and first_error.
++A signal interrupts the batch with EINTR and the counters
++describe the processed prefix if the result could be copied. Guest execution
++can service any remaining faults normally.
++
++Test guidance
++-------------
++
++Build an ARM64 kernel with CONFIG_KVM_GENERIC_PRE_FAULT_MEMORY=y, install it
++using the platform's normal kernel deployment procedure, and retain a known
++working boot entry. Build and run the selftest from this same source tree::
++
++    make O="$OUT" -j"$(nproc)" Image modules
++    make O="$OUT" headers_install INSTALL_HDR_PATH="$OUT/headers"
++    make -C tools/testing/selftests/kvm ARCH=arm64 INSTALL_HDR_PATH="$OUT/headers" \
++      "$PWD/tools/testing/selftests/kvm/aarch64/prefault_access_test"
++    tools/testing/selftests/kvm/aarch64/prefault_access_test
++
++The test covers profile capture, read access, file-backed private CoW, execute
++access, combined permissions, existing-mapping upgrades and rejection of
++invalid flags, reserved fields and mismatched page sizes. It checks partial
++replay across a missing page, START and STOP errors, and that guest writes
++do not modify the original backing file.
++
++For product validation, use a CubeSandbox build that records and processes the
++profile inside its template build transaction. Rebuild a template, confirm
++that its snapshot metadata contains prefault-v2.bin, and verify every enabled
++restore reports the expected applied page count, skipped=0 and first_error=0.
++Compare replay off/on using the same kernel, binaries, template and creation
++quota. Alternate order across repetitions and keep sandbox deletion outside
++create timing. Report avg/min/p50/p99/total/QPS and errors at C10N10, C50N50,
++C100N100, C200N200, C300N300, C400N400 and C500N500. Do not count an ioctl
++fallback as a pre-fault performance result.

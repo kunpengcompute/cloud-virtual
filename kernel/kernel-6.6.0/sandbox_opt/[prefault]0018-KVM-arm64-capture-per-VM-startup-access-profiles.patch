@@ -1,0 +1,309 @@
+From ab38b224bc9d023338744f0f7f6b744a022441c1 Mon Sep 17 00:00:00 2001
+From: Yanan Wang <wangyanan55@huawei.com>
+Date: Thu, 26 Nov 2026 10:03:08 +0800
+Subject: [PATCH 18/20] KVM: arm64: capture per-VM startup access profiles
+
+Record an atomic per-page union of R/W/X after successful RAM fault
+handling, including later permission upgrades. Force base-page mappings only
+within the recording window.
+
+Add VM start/stop ioctls with bounded allocation, serialized lifecycle and
+SRCU synchronization before exporting and freeing the recorder.
+
+Cloud Virtual adaptation of 0d0fc026a86f9f6cfe3379889c10a4c7df08788f:
+Reject virtCCA and nonzero START data. Drop the recorder lock before
+copying the detached array. Reserve page-table memory for permission
+faults that split a block, and require a software write fault before
+allowing hardware dirty tracking on recorded pages.
+
+Autonomously-by: Codex:GPT-6
+---
+ arch/arm64/include/asm/kvm_host.h |   4 +
+ arch/arm64/include/asm/kvm_mmu.h  |   1 +
+ arch/arm64/kvm/arm.c              |   4 +
+ arch/arm64/kvm/mmu.c              | 118 +++++++++++++++++++++++++++---
+ include/uapi/linux/kvm.h          |  16 ++++
+ 5 files changed, 134 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
+index 2f06906..449fa99 100644
+--- a/arch/arm64/include/asm/kvm_host.h
++++ b/arch/arm64/include/asm/kvm_host.h
+@@ -262,8 +262,12 @@ struct tlbidomain {
+ 	struct list_head *pcpu_vcpu_list;
+ };
+ 
++struct kvm_prefault_profile;
++
+ struct kvm_arch {
+ 	struct kvm_s2_mmu mmu;
++	struct mutex prefault_lock;
++	struct kvm_prefault_profile __rcu *prefault_profile;
+ 
+ 	/* VTCR_EL2 value for this VM */
+ 	u64    vtcr;
+diff --git a/arch/arm64/include/asm/kvm_mmu.h b/arch/arm64/include/asm/kvm_mmu.h
+index 4ce2bab..e8f81d1 100644
+--- a/arch/arm64/include/asm/kvm_mmu.h
++++ b/arch/arm64/include/asm/kvm_mmu.h
+@@ -334,5 +334,6 @@ static inline struct kvm *kvm_s2_mmu_to_kvm(struct kvm_s2_mmu *mmu)
+ }
+ 
+ long kvm_arm_prefault_batch(struct kvm_vcpu *vcpu, void __user *argp);
++long kvm_arm_prefault_profile(struct kvm *kvm, void __user *argp);
+ #endif /* __ASSEMBLY__ */
+ #endif /* __ARM64_KVM_MMU_H__ */
+diff --git a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
+index 2e7d6db..a933677 100644
+--- a/arch/arm64/kvm/arm.c
++++ b/arch/arm64/kvm/arm.c
+@@ -469,6 +469,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+ 		return ret;
+ 
+ 	mutex_init(&kvm->arch.config_lock);
++	mutex_init(&kvm->arch.prefault_lock);
+ 
+ #ifdef CONFIG_LOCKDEP
+ 	/* Clue in lockdep that the config_lock must be taken inside kvm->lock */
+@@ -566,6 +567,7 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
+ 		pkvm_destroy_hyp_vm(kvm);
+ 
+ 	kvm_destroy_vcpus(kvm);
++	kvfree(rcu_dereference_protected(kvm->arch.prefault_profile, 1));
+ 
+ 	kvm_unshare_hyp(kvm, kvm + 1);
+ 
+@@ -2694,6 +2696,8 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
+ 	struct kvm_device_attr attr;
+ 
+ 	switch (ioctl) {
++	case KVM_ARM_VM_PREFAULT_PROFILE:
++		return kvm_arm_prefault_profile(kvm, argp);
+ #ifdef CONFIG_HISI_VIRTCCA_HOST
+ 	case KVM_LOAD_USER_DATA: {
+ 		return kvm_load_user_data(kvm, arg);
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index 9ad552e..b077252 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1517,6 +1517,38 @@ static int realm_map_ipa(struct kvm *kvm, phys_addr_t ipa,
+ 	return realm_map_protected(realm, ipa, pfn, map_size, memcache);
+ }
+ 
++struct kvm_prefault_profile {
++	u64 base_gfn;
++	u32 pages;
++	u8 data[];
++};
++
++static void record_prefault_access(struct kvm_prefault_profile *profile,
++				  gpa_t gpa, bool write, bool exec,
++				  unsigned long mapping_size)
++{
++	u64 index = (gpa >> PAGE_SHIFT) - profile->base_gfn;
++	u8 access = KVM_ARM_PRE_FAULT_READ;
++	u8 *entry, old, value;
++
++	if (index >= profile->pages)
++		return;
++
++	if (write)
++		access |= KVM_ARM_PRE_FAULT_WRITE;
++	if (exec)
++		access |= KVM_ARM_PRE_FAULT_EXEC;
++
++	entry = &profile->data[index];
++	old = READ_ONCE(*entry);
++	do {
++		value = (max_t(u8, old >> 3, ilog2(mapping_size)) << 3) |
++			(old & KVM_ARM_PRE_FAULT_ACCESS_MASK) | access;
++		if (value == old)
++			return;
++	} while (!try_cmpxchg(entry, &old, value));
++}
++
+ struct kvm_s2_fault_desc {
+ 	struct kvm_vcpu		*vcpu;
+ 	phys_addr_t		fault_ipa;
+@@ -1524,6 +1556,7 @@ struct kvm_s2_fault_desc {
+ 	unsigned long		hva;
+ 	unsigned long		esr;
+ 	struct kvm_s2_mmu	*mmu;
++	struct kvm_prefault_profile *profile;
+ 	u64			access;
+ 	bool			explicit_access;
+ };
+@@ -1550,6 +1583,7 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	int ret = 0;
+ 	bool write_fault, writable = false;
+ 	bool force_pte = s2fd->explicit_access;
++	bool profiling = false;
+ 	bool exec_fault, mte_allowed;
+ 	bool device = false, vfio_allow_any_uc = false;
+ 	unsigned long mmu_seq;
+@@ -1592,12 +1626,12 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 
+ 	/*
+ 	 * Permission faults just need to update the existing leaf entry,
+-	 * and so normally don't require allocations from the memcache. The
+-	 * only exception to this is when dirty logging is enabled at runtime
+-	 * and a write fault needs to collapse a block entry into a table.
++	 * and so normally don't require allocations from the memcache.
++	 * Dirty logging or profiling can split a block into a table.
+ 	 */
+ 	if (fault_status != ESR_ELx_FSC_PERM ||
+-	    (logging_active && write_fault)) {
++	    (logging_active && write_fault) ||
++	    (s2fd->profile && fault_granule > PAGE_SIZE)) {
+ 		ret = kvm_mmu_topup_memory_cache(memcache,
+ 						 kvm_mmu_cache_min_pages_mmu(mmu));
+ 		if (ret)
+@@ -1620,7 +1654,12 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 	 * logging_active is guaranteed to never be true for VM_PFNMAP
+ 	 * memslots.
+ 	 */
+-	if (logging_active || force_pte) {
++	/* Learn upgrades as well as the initial translation fault. */
++	if (s2fd->profile && !(vma->vm_flags & (VM_IO | VM_PFNMAP)))
++		profiling = (fault_ipa >> PAGE_SHIFT) - s2fd->profile->base_gfn <
++			    s2fd->profile->pages;
++
++	if (logging_active || force_pte || profiling) {
+ 		force_pte = true;
+ 		vma_shift = PAGE_SHIFT;
+ 	} else if (_vcpu_is_rec(vcpu)) {
+@@ -1680,7 +1719,7 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 
+ 	pfn = __gfn_to_pfn_memslot(memslot, gfn, false, false, NULL,
+ 				   write_fault,
+-				   s2fd->explicit_access && !write_fault ?
++				   (s2fd->explicit_access || profiling) && !write_fault ?
+ 				   NULL : &writable, NULL);
+ 	if (pfn == KVM_PFN_ERR_HWPOISON) {
+ 		/* If a result is specified, let the caller handle this. */
+@@ -1773,7 +1812,7 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 
+ #ifdef CONFIG_ARM64_HDBSS
+ 	if (kvm->enable_hdbss && logging_active &&
+-	    (!s2fd->explicit_access || write_fault))
++	    ((!s2fd->explicit_access && !profiling) || write_fault))
+ 		prot |= KVM_PGTABLE_PROT_DBM;
+ #endif
+ 
+@@ -1785,7 +1824,7 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 			prot |= KVM_PGTABLE_PROT_NORMAL_NC;
+ 		else
+ 			prot |= KVM_PGTABLE_PROT_DEVICE;
+-	} else if (!s2fd->explicit_access &&
++	} else if (!s2fd->explicit_access && !profiling &&
+ 		   cpus_have_final_cap(ARM64_HAS_CACHE_DIC)) {
+ 		prot |= KVM_PGTABLE_PROT_X;
+ 	}
+@@ -1816,6 +1855,10 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
+ 		mark_page_dirty_in_slot(kvm, memslot, gfn);
+ 	}
+ 
++	if (profiling && !ret && !device)
++		record_prefault_access(s2fd->profile, s2fd->fault_ipa,
++				       write_fault, exec_fault, vma_pagesize);
++
+ out_unlock:
+ 	read_unlock(&kvm->mmu_lock);
+ 	kvm_release_pfn_clean(pfn);
+@@ -2002,7 +2045,9 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
+ 		.hva		= hva,
+ 		.esr		= esr,
+ 		.mmu		= mmu,
+-
++		.profile	= mmu == &vcpu->kvm->arch.mmu ?
++				srcu_dereference(vcpu->kvm->arch.prefault_profile,
++						 &vcpu->kvm->srcu) : NULL,
+ 	};
+ 
+ 	ret = user_mem_abort(&s2fd, fault_status, NULL);
+@@ -2828,3 +2873,58 @@ free_runs:
+ 	kvfree(runs);
+ 	return ret;
+ }
++
++long kvm_arm_prefault_profile(struct kvm *kvm, void __user *argp)
++{
++	struct kvm_prefault_profile *profile;
++	struct kvm_arm_prefault_profile req;
++	int ret = 0;
++
++	if (is_protected_kvm_enabled() || kvm_is_realm(kvm))
++		return -EOPNOTSUPP;
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++	if (req.reserved || (req.op == KVM_ARM_PRE_FAULT_PROFILE_START && req.data) ||
++	    !prefault_extent_valid(kvm, req.base_gpa, req.pages))
++		return -EINVAL;
++
++	mutex_lock(&kvm->arch.prefault_lock);
++	profile = rcu_dereference_protected(kvm->arch.prefault_profile,
++					   lockdep_is_held(&kvm->arch.prefault_lock));
++	switch (req.op) {
++	case KVM_ARM_PRE_FAULT_PROFILE_START:
++		if (profile) {
++			ret = -EBUSY;
++			break;
++		}
++		profile = kvzalloc(struct_size(profile, data, req.pages),
++				   GFP_KERNEL_ACCOUNT);
++		if (!profile) {
++			ret = -ENOMEM;
++			break;
++		}
++		profile->base_gfn = req.base_gpa >> PAGE_SHIFT;
++		profile->pages = req.pages;
++		rcu_assign_pointer(kvm->arch.prefault_profile, profile);
++		break;
++	case KVM_ARM_PRE_FAULT_PROFILE_STOP:
++		if (!profile || profile->base_gfn != req.base_gpa >> PAGE_SHIFT ||
++		    profile->pages != req.pages) {
++			ret = -EINVAL;
++			break;
++		}
++		rcu_assign_pointer(kvm->arch.prefault_profile, NULL);
++		synchronize_srcu(&kvm->srcu);
++		/* The detached array is private. Do not hold the lock across user faults. */
++		mutex_unlock(&kvm->arch.prefault_lock);
++		if (copy_to_user(u64_to_user_ptr(req.data), profile->data, req.pages))
++			ret = -EFAULT;
++		kvfree(profile);
++		return ret;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	mutex_unlock(&kvm->arch.prefault_lock);
++	return ret;
++}
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 2497255..e4d62be 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -2387,6 +2387,22 @@ struct kvm_arm_prefault_batch {
+ };
+ #define KVM_ARM_VCPU_PREFAULT_BATCH _IOWR(KVMIO, 0xda, struct kvm_arm_prefault_batch)
+ 
++/*
++ * The VM-wide recorder covers a bounded region of guest RAM. START allocates
++ * an empty profile, STOP copies one byte per base page and ends recording.
++ * A nonzero byte is (log2 mapping size << 3) | observed access bits.
++ */
++#define KVM_ARM_PRE_FAULT_PROFILE_START	1
++#define KVM_ARM_PRE_FAULT_PROFILE_STOP	2
++struct kvm_arm_prefault_profile {
++	__u64 base_gpa;
++	__u64 data; /* Zero on START, userspace output address on STOP. */
++	__u32 pages;
++	__u16 op;
++	__u16 reserved;
++};
++#define KVM_ARM_VM_PREFAULT_PROFILE _IOW(KVMIO, 0xdb, struct kvm_arm_prefault_profile)
++
+ struct kvm_arm_get_vdomain {
+ 	__u8 max_vdomains;
+ };

@@ -1,0 +1,82 @@
+From 3e61e63863cba4ddb65c1ec08817537c0e5bfeb7 Mon Sep 17 00:00:00 2001
+From: North-C <liuyuqingxd@foxmail.com>
+Date: Mon, 9 Nov 2026 14:55:59 +0800
+Subject: [PATCH] perf(shim): use virtio-console as the aarch64 guest console
+
+The aarch64 port set console=ttyAMA0,115200, so the guest agent (PID 1)
+writes its stdout through the emulated PL011 UART. Every byte costs a
+flag register read plus a data register write, both trapping to the VMM,
+and the VMM writes and flushes each byte on the vCPU thread. Under high
+concurrency sandbox creation this inflates the in-guest create/start
+steps several-fold.
+
+Use console=hvc0 on every architecture, as x86_64 already does. The VMM
+always exposes virtio-console, so the device model and snapshot layout
+are unchanged; output is batched per write and drained by the console
+device thread. Boot messages printed before hvc0 registers still reach
+the PL011 through the earlycon the VMM appends on aarch64. Existing
+templates keep their console until rebuilt, since the cmdline only
+applies at boot.
+
+Backported onto CubeSandbox v0.5.1 (a164417f497234a0d787cb328b0ae96480b1569b).
+
+Upstream-PR: TencentCloud/CubeSandbox#1992
+Upstream-commit: ba4c0d50202fc2b7b5dbd58b1406fb2f9c376da6
+BoostKit-PR: boostkit/CubeSandbox!21
+BoostKit-commit: d700ed39af234bcc00a4d2f3e2b271edaa011591
+Signed-off-by: North-C <liuyuqingxd@foxmail.com>
+---
+ CubeShim/shim/src/hypervisor/config.rs | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/CubeShim/shim/src/hypervisor/config.rs b/CubeShim/shim/src/hypervisor/config.rs
+index f0b4db0a..f340b7e3 100644
+--- a/CubeShim/shim/src/hypervisor/config.rs
++++ b/CubeShim/shim/src/hypervisor/config.rs
+@@ -79,9 +79,10 @@ impl Default for VmConfig {
+         #[cfg(target_arch = "x86_64")]
+         params.extend(["no_timer_check".to_string(), "noreplace-smp".to_string()]);
+         params.extend(["printk.devkmsg=on".to_string()]);
+-        #[cfg(target_arch = "aarch64")]
+-        params.push("console=ttyAMA0,115200".to_string());
+-        #[cfg(not(target_arch = "aarch64"))]
++        // virtio-console on every architecture: output is batched through a
++        // virtqueue and drained off the vCPU thread, while a UART console traps
++        // every byte. On aarch64 the VMM still appends a PL011 earlycon for
++        // boot messages printed before hvc0 registers.
+         params.push("console=hvc0".to_string());
+         params.extend([
+             "net.ifnames=0".to_string(),
+@@ -465,9 +466,6 @@ mod tests {
+         #[cfg(target_arch = "x86_64")]
+         params.extend(["no_timer_check".to_string(), "noreplace-smp".to_string()]);
+         params.extend(["printk.devkmsg=on".to_string()]);
+-        #[cfg(target_arch = "aarch64")]
+-        params.push("console=ttyAMA0,115200".to_string());
+-        #[cfg(not(target_arch = "aarch64"))]
+         params.push("console=hvc0".to_string());
+         params.extend([
+             "net.ifnames=0".to_string(),
+@@ -482,6 +480,19 @@ mod tests {
+         assert_eq!(config.cmdlines, params);
+     }
+ 
++    #[test]
++    fn guest_console_is_virtio_console() {
++        let config = VmConfig::default();
++        let consoles: Vec<&String> = config
++            .cmdlines
++            .iter()
++            .filter(|p| p.starts_with("console="))
++            .collect();
++        // A trailing UART console= would become /dev/console and route the
++        // agent's stdout through a byte-per-exit device again.
++        assert_eq!(consoles, vec!["console=hvc0"]);
++    }
++
+     #[test]
+     fn utils_config_func() {
+         let mut config = VmConfig::default();
+-- 
+2.50.1 (Apple Git-155)
+

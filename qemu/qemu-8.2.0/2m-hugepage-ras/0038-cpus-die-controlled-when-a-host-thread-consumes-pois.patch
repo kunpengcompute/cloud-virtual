@@ -1,0 +1,84 @@
+From a03f55ca8e8d48c88d4feea3be589c364d55dacc Mon Sep 17 00:00:00 2001
+From: lucky1e <lutong14@huawei.com>
+Date: Sat, 7 Nov 2026 10:28:45 +0800
+Subject: [PATCH 38/41] cpus: die controlled when a host thread consumes
+ poisoned guest memory
+
+A non-vCPU thread taking BUS_MCEERR_AR consumed genuinely poisoned
+memory (e.g. I/O into a guest page the host kernel dropped).  Instead
+of tripping the assert in kvm_on_sigbus(), write one best-effort line
+and _exit(1), matching the kill-VM red line of the RAS handling.  AO
+keeps routing to kvm_on_sigbus() as before.
+---
+ system/cpus.c | 45 +++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/system/cpus.c b/system/cpus.c
+index adc22f678af..2da258e699d 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -364,6 +364,27 @@ static void sigbus_reraise(void)
+     abort();
+ }
+ 
++/*
++ * Controlled, explained death from signal context for unrecoverable
++ * memory-error consumption on a non-vCPU thread: one best-effort
++ * write() (stdio is not async-signal-safe) and _exit(1), matching the
++ * kill-VM red line of the RAS handling.
++ */
++static G_GNUC_NORETURN void sigbus_die(const char *what, void *addr)
++{
++    char buf[192];
++    int len;
++    size_t n;
++
++    len = snprintf(buf, sizeof(buf), "%s (addr %p), killing the VM\n",
++                   what, addr);
++    n = len < 0 ? 0 : MIN((size_t)len, sizeof(buf) - 1);
++    if (n && write(STDERR_FILENO, buf, n) < 0) {
++        /* best effort only, the exit code carries the red line */
++    }
++    _exit(1);
++}
++
+ static void sigbus_handler(int n, siginfo_t *siginfo, void *ctx)
+ {
+     if (siginfo->si_code != BUS_MCEERR_AO && siginfo->si_code != BUS_MCEERR_AR) {
+@@ -375,11 +396,31 @@ static void sigbus_handler(int n, siginfo_t *siginfo, void *ctx)
+         if (kvm_on_sigbus_vcpu(current_cpu, siginfo->si_code, siginfo->si_addr)) {
+             sigbus_reraise();
+         }
+-    } else {
+-        /* Called synchronously (via signalfd) in main thread.  */
++    } else if (siginfo->si_code == BUS_MCEERR_AO) {
++        /*
++         * AO is dispatched via signalfd in main-loop context (the
++         * kernel reports injection-type errors to the process leader),
++         * so it can arrive *late*: by the time it is read, the page may
++         * already have been recovered by a vCPU's AR.  Never take the
++         * red-line branch for AO - route it to kvm_on_sigbus(), where
++         * hugetlb_ras_handle() swallows the late duplicate of an
++         * already-recovered event and queues anything else for recovery
++         * as usual.
++         */
+         if (kvm_on_sigbus(siginfo->si_code, siginfo->si_addr)) {
+             sigbus_reraise();
+         }
++    } else {
++        /*
++         * A non-vCPU thread consumed genuinely poisoned memory (e.g.
++         * I/O into a guest page the host kernel dropped).  While SIGBUS
++         * was blocked on such threads the kernel reset it to SIG_DFL
++         * and force-killed the process; now that threads keep SIGBUS
++         * deliverable, make the same outcome controlled and explained
++         * instead of tripping the assert in kvm_on_sigbus().
++         */
++        sigbus_die("host thread consumed poisoned guest memory",
++                   siginfo->si_addr);
+     }
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

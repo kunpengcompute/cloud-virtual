@@ -1,0 +1,66 @@
+From d0b489800638d532827e067c8a34b443171c8d46 Mon Sep 17 00:00:00 2001
+From: wangyize <wangyize7@huawei.com>
+Date: Fri, 23 Oct 2026 12:06:07 +0800
+Subject: [PATCH 1/6] Sync KVM ARM VGIC batch register UAPI to QEMU headers
+
+Add KVM_DEV_ARM_VGIC_GRP_BATCH_REGS and kvm_dev_arm_vgic_batch_entry
+struct to both arm and arm64 QEMU vendored kernel headers.
+
+Signed-off-by: Chuan Zheng <zhengchuan@huawei.com>
+Signed-off-by: Yize Wang <wangyize7@huawei.com>
+---
+ linux-headers/asm-arm/kvm.h   | 8 ++++++++
+ linux-headers/asm-arm64/kvm.h | 8 ++++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/linux-headers/asm-arm/kvm.h b/linux-headers/asm-arm/kvm.h
+index 0db5644e27a..cbf6188db85 100644
+--- a/linux-headers/asm-arm/kvm.h
++++ b/linux-headers/asm-arm/kvm.h
+@@ -246,11 +246,19 @@ struct kvm_vcpu_events {
+ #define KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS 6
+ #define KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO  7
+ #define KVM_DEV_ARM_VGIC_GRP_ITS_REGS	8
++#define KVM_DEV_ARM_VGIC_GRP_BATCH_REGS 10
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT	10
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_MASK \
+ 			(0x3fffffULL << KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT)
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INTID_MASK 0x3ff
+ #define VGIC_LEVEL_INFO_LINE_LEVEL	0
++#define KVM_DEV_ARM_VGIC_BATCH_MAX 4096
++
++struct kvm_dev_arm_vgic_batch_entry {
++    __u32 group;
++    __u64 attr;
++    __u32 val;
++};
+ 
+ /* Device Control API on vcpu fd */
+ #define KVM_ARM_VCPU_PMU_V3_CTRL	0
+diff --git a/linux-headers/asm-arm64/kvm.h b/linux-headers/asm-arm64/kvm.h
+index a5e41e27123..a547c52c504 100644
+--- a/linux-headers/asm-arm64/kvm.h
++++ b/linux-headers/asm-arm64/kvm.h
+@@ -426,11 +426,19 @@ enum {
+ #define KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO  7
+ #define KVM_DEV_ARM_VGIC_GRP_ITS_REGS 8
+ #define KVM_DEV_ARM_VGIC_GRP_MAINT_IRQ  9
++#define KVM_DEV_ARM_VGIC_GRP_BATCH_REGS 10
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT	10
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_MASK \
+ 			(0x3fffffULL << KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT)
+ #define KVM_DEV_ARM_VGIC_LINE_LEVEL_INTID_MASK	0x3ff
+ #define VGIC_LEVEL_INFO_LINE_LEVEL	0
++#define KVM_DEV_ARM_VGIC_BATCH_MAX 4096
++
++struct kvm_dev_arm_vgic_batch_entry {
++    __u32 group;
++    __u64 attr;
++    __u32 val;
++};
+ 
+ #define   KVM_DEV_ARM_VGIC_CTRL_INIT		0
+ #define   KVM_DEV_ARM_ITS_SAVE_TABLES           1
+-- 
+2.50.1 (Apple Git-155)
+

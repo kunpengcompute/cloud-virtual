@@ -1,0 +1,105 @@
+From ec35d0ba52145fd4770a99086641d43d3f8a0ed0 Mon Sep 17 00:00:00 2001
+From: lucky1e <lutong14@huawei.com>
+Date: Sat, 7 Nov 2026 10:30:38 +0800
+Subject: [PATCH 39/41] hw/acpi/ghes: add acpi_ghes_error_pending() helper
+
+Report whether the Read Ack register of an error source is still
+waiting for the guest to acknowledge the previous record.  The offset
+resolution mirrors ghes_record_cper_errors(): the shared
+etc/hardware_errors block on the legacy layout, the per-source
+HEST-described register on the multi-source layout.  A source that is
+not present in HEST is reported as not pending; the record path emits
+the actual error for it.
+
+The hugetlb large page recovery uses this to wait for the guest's
+error consumption before stopping the VM for the migration: the Read
+Ack handshake only completes while the guest is running, and a stopped
+guest could never clear a pending record.
+---
+ hw/acpi/ghes-stub.c    |  7 ++++++-
+ hw/acpi/ghes.c         | 34 ++++++++++++++++++++++++++++++++++
+ include/hw/acpi/ghes.h |  7 +++++++
+ 3 files changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/hw/acpi/ghes-stub.c b/hw/acpi/ghes-stub.c
+index 79fd7c01104..d3f0b1b8d4b 100644
+--- a/hw/acpi/ghes-stub.c
++++ b/hw/acpi/ghes-stub.c
+@@ -20,4 +20,9 @@ int acpi_ghes_memory_errors(AcpiGhesState *ags, uint16_t source_id,
+ AcpiGhesState *acpi_ghes_get_state(void)
+ {
+     return NULL;
+-}
+\ No newline at end of file
++}
++
++bool acpi_ghes_error_pending(AcpiGhesState *ags, uint16_t source_id)
++{
++    return false;
++}
+diff --git a/hw/acpi/ghes.c b/hw/acpi/ghes.c
+index b1554d1fb73..a41d9e38349 100644
+--- a/hw/acpi/ghes.c
++++ b/hw/acpi/ghes.c
+@@ -584,6 +584,40 @@ void ghes_record_cper_errors(AcpiGhesState *ags, const void *cper, size_t len,
+     notifier_list_notify(&acpi_generic_error_notifiers, &source_id);
+ }
+ 
++/*
++ * Return true while the Read Ack register of @source_id is still
++ * waiting for the guest to acknowledge the previous error record (the
++ * register is cleared on record and the guest writes 1 on ack).  The
++ * handshake is per source in the multi-source HEST layout; on the
++ * legacy layout all sources share the single etc/hardware_errors block
++ * and its one Read Ack register.
++ *
++ * A source that cannot be resolved (not present in HEST) is reported
++ * as not pending: the record path emits the actual error for it.
++ */
++bool acpi_ghes_error_pending(AcpiGhesState *ags, uint16_t source_id)
++{
++    uint64_t cper_addr = 0, read_ack_register_addr = 0, read_ack_register;
++    Error *err = NULL;
++
++    if (!ags->use_hest_addr) {
++        get_hw_error_offsets(le64_to_cpu(ags->hw_error_le),
++                             &cper_addr, &read_ack_register_addr);
++    } else {
++        get_ghes_source_offsets(source_id, le64_to_cpu(ags->hest_addr_le),
++                                &cper_addr, &read_ack_register_addr, &err);
++        if (err) {
++            error_free(err);
++            return false;
++        }
++    }
++
++    cpu_physical_memory_read(read_ack_register_addr, &read_ack_register,
++                             sizeof(read_ack_register));
++    /* Zero means OSPM has not acknowledged the previous error yet. */
++    return !read_ack_register;
++}
++
+ int acpi_ghes_memory_errors(AcpiGhesState *ags, uint16_t source_id,
+                             uint64_t physical_address)
+ {
+diff --git a/include/hw/acpi/ghes.h b/include/hw/acpi/ghes.h
+index 975c39c0795..be6ba5dc0b0 100644
+--- a/include/hw/acpi/ghes.h
++++ b/include/hw/acpi/ghes.h
+@@ -104,6 +104,13 @@ int acpi_ghes_memory_errors(AcpiGhesState *ags, uint16_t source_id,
+ void ghes_record_cper_errors(AcpiGhesState *ags, const void *cper, size_t len,
+                              uint16_t source_id, Error **errp);
+ 
++/*
++ * Return true while the guest has not yet acknowledged the previous error
++ * record of @source_id (its Read Ack register is still clear).  Used to
++ * wait for the guest's error consumption before recording a new error.
++ */
++bool acpi_ghes_error_pending(AcpiGhesState *ags, uint16_t source_id);
++
+ /**
+  * acpi_ghes_get_state: Get a pointer for ACPI ghes state
+  *
+-- 
+2.50.1 (Apple Git-155)
+

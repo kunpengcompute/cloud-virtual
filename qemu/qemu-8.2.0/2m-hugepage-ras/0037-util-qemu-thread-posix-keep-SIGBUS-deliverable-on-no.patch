@@ -1,0 +1,43 @@
+From 1245b4b299bc133dd92d9b6eb1c93b655a7a42be Mon Sep 17 00:00:00 2001
+From: lucky1e <lutong14@huawei.com>
+Date: Sat, 7 Nov 2026 10:28:45 +0800
+Subject: [PATCH 37/41] util/qemu-thread-posix: keep SIGBUS deliverable on
+ non-vCPU threads
+
+On Linux SIGBUS also carries machine check errors (BUS_MCEERR_AR/AO).
+Blocking it in new threads makes the kernel reset it to SIG_DFL and
+kill the whole process when a non-vCPU thread (e.g. an I/O worker
+DMAing into guest RAM) touches poisoned memory, leaving QEMU no chance
+to diagnose or choose the exit path.  Threads that must not take it
+(the hugetlb-ras listener) re-block it themselves.
+---
+ util/qemu-thread-posix.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index b2e26e21205..e40b10bdb2a 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -570,6 +570,19 @@ void qemu_thread_create(QemuThread *thread, const char *name,
+     sigdelset(&set, SIGSEGV);
+     sigdelset(&set, SIGFPE);
+     sigdelset(&set, SIGILL);
++#ifdef CONFIG_LINUX
++    /*
++     * On Linux SIGBUS also carries machine check errors
++     * (BUS_MCEERR_AR/AO), and sigbus_handler() dispatches them per
++     * thread.  Keeping it blocked here would make the kernel reset it
++     * to SIG_DFL and kill the whole process when a non-vCPU thread
++     * (e.g. an I/O worker DMAing into guest RAM) touches poisoned
++     * memory, leaving QEMU no chance to diagnose or choose the exit
++     * path.  Threads that must not take it (the hugetlb-ras listener)
++     * re-block it themselves.
++     */
++    sigdelset(&set, SIGBUS);
++#endif
+     /* TODO avoid SIGBUS loss on macOS */
+     pthread_sigmask(SIG_SETMASK, &set, &oldset);
+ 
+-- 
+2.50.1 (Apple Git-155)
+

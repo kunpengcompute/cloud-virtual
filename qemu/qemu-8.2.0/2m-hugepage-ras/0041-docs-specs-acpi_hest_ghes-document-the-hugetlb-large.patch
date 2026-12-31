@@ -1,0 +1,40 @@
+From 4b9dff6009d4aab7e9c702e73c523bed6dcdcbb1 Mon Sep 17 00:00:00 2001
+From: lucky1e <lutong14@huawei.com>
+Date: Sat, 7 Nov 2026 10:38:21 +0800
+Subject: [PATCH 41/41] docs/specs/acpi_hest_ghes: document the hugetlb large
+ page recovery path
+
+---
+ docs/specs/acpi_hest_ghes.rst | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/docs/specs/acpi_hest_ghes.rst b/docs/specs/acpi_hest_ghes.rst
+index 3c18411d3d9..a29eb8ccc1c 100644
+--- a/docs/specs/acpi_hest_ghes.rst
++++ b/docs/specs/acpi_hest_ghes.rst
+@@ -128,3 +128,22 @@ Design Details
+ 
+ (11) kvm_arch_on_sigbus_vcpu() reports RAS errors via a SEA notifications,
+      when a SIGBUS event is triggered.
++
++(12) When the SIGBUS address belongs to a shared file-backed hugetlb large
++     page, the hugetlb-ras listener takes over first: while the VM is still
++     running it waits for the Read Ack slots of both error sources to become
++     free, then stops the VM, migrates the large page to a fresh one (copying
++     the still-valid sub pages from the backend file, zero-filling the
++     poisoned sub page) and swaps the mapping in place, and only then
++     performs the per-channel notification from (9) (SEA injection for AR,
++     GPIO record + GED error event for AO) before resuming the VM.  The
++     damaged sub page stays off-limits for the guest afterwards: an I/O
++     region overlaid on its GPA makes every later access exit to the
++     accessing vCPU, which then receives the SEA, reproducing the bare-metal
++     re-trap-on-consume semantics.  A fault on a different page while one is
++     still being handled, or a failed migration, is considered unrecoverable
++     and terminates the VM.  This is the base variant of the recovery: each
++     large page is recovered at most once and each recovery may carry at
++     most one damaged sub page - a second error on an already-recovered page,
++     or a migration discovering several unreadable sub pages, is likewise
++     unrecoverable and terminates the VM.
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,116 @@
+From e5433c62bcbcdbba8bbc50c07b6737bacfde1da0 Mon Sep 17 00:00:00 2001
+From: renyanyi <renyanyi@huawei.com>
+Date: Tue, 10 Nov 2026 13:36:35 +0800
+Subject: [PATCH 34/41] acpi/ghes: fix error handling in the CPER record path
+
+Bail out of ghes_record_cper_errors() as soon as
+get_ghes_source_offsets() fails instead of proceeding with an
+unset error block address, and restore the zero Generic Error
+Status Block address check that was lost during the HEST rework.
+ERRP_GUARD() keeps the *errp test safe for NULL-errp callers.
+
+Validate the CPER record itself: records too small to hold a
+Generic Error Status Block header, or whose data_length announces
+more Generic Error Data Entries than the record carries, can not
+be parsed by the guest OSPM and may leave the error source
+unacknowledged.  Reject them before touching guest memory.
+
+Fix qmp_inject_ghes_v2_error() to report the missing GHES state in
+the branch that lacks it and let qbase64_decode()'s own error
+propagate, and make virt_acpi_build() test vms->acpi_dev instead
+of the always non-NULL ACPI_GED() cast result.
+
+Signed-off-by: Ren Yanyi <renyanyi@huawei.com>
+---
+ hw/acpi/ghes.c           | 28 ++++++++++++++++++++++++++++
+ hw/acpi/ghes_cper.c      |  3 +--
+ hw/arm/virt-acpi-build.c |  2 +-
+ 3 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/hw/acpi/ghes.c b/hw/acpi/ghes.c
+index 06555905ceb..b1554d1fb73 100644
+--- a/hw/acpi/ghes.c
++++ b/hw/acpi/ghes.c
+@@ -516,19 +516,47 @@ NotifierList acpi_generic_error_notifiers =
+ void ghes_record_cper_errors(AcpiGhesState *ags, const void *cper, size_t len,
+                              uint16_t source_id, Error **errp)
+ {
++    ERRP_GUARD();
+     uint64_t cper_addr = 0, read_ack_register_addr = 0, read_ack_register;
++    uint32_t data_length;
+ 
+     if (len > ACPI_GHES_MAX_RAW_DATA_LENGTH) {
+         error_setg(errp, "GHES CPER record is too big: %zd", len);
+         return;
+     }
+ 
++    if (len < ACPI_GHES_GESB_SIZE) {
++        error_setg(errp, "GHES CPER record is too small: %zd", len);
++        return;
++    }
++
++    /*
++     * The Generic Error Data Entries announced by the Generic Error
++     * Status Block header (data_length at offset 12, ACPI 6.2 Table
++     * 18-380) must fit inside the record.
++     */
++    data_length = ldl_le_p((const uint8_t *)cper + 12);
++    if (data_length > len - ACPI_GHES_GESB_SIZE) {
++        error_setg(errp,
++                   "GHES CPER record data length %u exceeds record size %zd",
++                   data_length, len);
++        return;
++    }
++
+     if (!ags->use_hest_addr) {
+         get_hw_error_offsets(le64_to_cpu(ags->hw_error_le),
+                              &cper_addr, &read_ack_register_addr);
+     } else {
+         get_ghes_source_offsets(source_id, le64_to_cpu(ags->hest_addr_le),
+                                 &cper_addr, &read_ack_register_addr, errp);
++        if (*errp) {
++            return;
++        }
++    }
++
++    if (!cper_addr) {
++        error_setg(errp, "can not find Generic Error Status Block");
++        return;
+     }
+ 
+     cpu_physical_memory_read(read_ack_register_addr,
+diff --git a/hw/acpi/ghes_cper.c b/hw/acpi/ghes_cper.c
+index 0c163223577..1516a7eb244 100644
+--- a/hw/acpi/ghes_cper.c
++++ b/hw/acpi/ghes_cper.c
+@@ -25,13 +25,12 @@ void qmp_inject_ghes_v2_error(const char *qmp_cper, Error **errp)
+ 
+     ags = acpi_ghes_get_state();
+     if (!ags) {
+-        
++        error_setg(errp, "GHES is not available");
+         return;
+     }
+ 
+     cper = qbase64_decode(qmp_cper, -1, &len, errp);
+     if (!cper) {
+-        error_setg(errp, "GHES is not available");
+         return;
+     }
+ 
+diff --git a/hw/arm/virt-acpi-build.c b/hw/arm/virt-acpi-build.c
+index 7cc76d9db10..5dd13c93f0f 100644
+--- a/hw/arm/virt-acpi-build.c
++++ b/hw/arm/virt-acpi-build.c
+@@ -2009,7 +2009,7 @@ void virt_acpi_build(VirtMachineState *vms, AcpiBuildTables *tables)
+ 
+         acpi_ged_state = ACPI_GED(vms->acpi_dev);
+         ags = &acpi_ged_state->ghes_state;
+-        if (ags) {
++        if (vms->acpi_dev) {
+             acpi_add_table(table_offsets, tables_blob);
+ 
+             if (!ags->use_hest_addr) {
+-- 
+2.50.1 (Apple Git-155)
+

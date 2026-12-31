@@ -1,0 +1,54 @@
+From 221eee64b4a372e598a2931411f0f83eae739d4e Mon Sep 17 00:00:00 2001
+From: lucky1e <lutong14@huawei.com>
+Date: Fri, 6 Nov 2026 10:28:05 +0800
+Subject: [PATCH 35/41] physmem: skip qemu_ram_remap on large-page backed
+ blocks
+
+kvm_unpoison_all() runs on every guest-initiated reset and remaps each
+page ever reported through the KVM hwpoison list at TARGET_PAGE_SIZE
+granularity.  On a large-page backed RAMBlock (hugetlbfs file or
+memfd-hugetlb) that sub-page mmap(MAP_FIXED) cannot be expressed -
+hugetlbfs requires huge-page aligned and sized mappings - so it fails
+with EINVAL and the error path exit(1)s: one reported RAS event turns
+any later guest reboot / system_reset into QEMU suicide.
+
+Block-level preallocation does not save this either: the backend
+prealloc property only faults pages in at startup; the RAM_PREALLOC
+flag that makes qemu_ram_remap() a no-op is only ever set by
+qemu_ram_alloc_from_ptr(), never for fd-backed blocks.
+
+Skip the remap when the block page size exceeds the requested remap
+length.  The poisoned page stays out of the guest mapping, so the
+first post-reset access to it re-reports the error instead of silently
+consuming bad data; for pages already migrated by the hugetlb RAS
+recovery the GPA-level poison traps keep guarding the damaged slots.
+Small-page backed blocks keep the existing remap behavior.
+---
+ system/physmem.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/system/physmem.c b/system/physmem.c
+index 96669c57c6b..de3aafd7a09 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -2209,6 +2209,17 @@ void qemu_ram_remap(ram_addr_t addr, ram_addr_t length)
+             vaddr = ramblock_ptr(block, offset);
+             if (block->flags & RAM_PREALLOC) {
+                 ;
++            } else if (block->page_size > length) {
++                /*
++                 * A remap cannot be expressed at this granularity on a
++                 * large-page backed block: hugetlbfs mappings must be
++                 * aligned and sized in whole huge pages, so the mmap()
++                 * below would fail with EINVAL.  Skip the remap instead
++                 * of killing the VM: the poisoned page stays unmapped,
++                 * so the first post-reset access to it re-reports the
++                 * error instead of silently consuming bad data.
++                 */
++                ;
+             } else if (xen_enabled()) {
+                 abort();
+             } else {
+-- 
+2.50.1 (Apple Git-155)
+
